@@ -21,7 +21,8 @@ export DEEPSEEK_API_KEY=...
 clarkode ask "explica este repositorio"      # un turno con tools
 clarkode tui                                # TUI de pantalla completa (una hebra, ANSI)
 clarkode                                    # REPL
-clarkode doctor                             # valida clave, modelo, URL y handshake TLS
+clarkode doctor                             # valida clave, modelo, URL y conectividad
+clarkode models                             # GET /v1/models del endpoint configurado
 clarkode local                              # sin red: JSONL {"tool":..,"args":..}
 clarkode ask --model pro --effort high --image foto.png "mira esto"
 clarkode tui --session trabajo --system-file persona.md
@@ -35,6 +36,20 @@ Variables de entorno:
 | `DEEPSEEK_BASE_URL` | Default `https://api.deepseek.com`. Solo `https://`. |
 | `DEEPSEEK_MODEL` | Default `deepseek-flash`. |
 | `CLARKODE_SESSION` | Directorio de sesión; precedencia sobre `--session`. |
+
+Cualquier endpoint OpenAI-compatible sirve, con `http://` o `https://`:
+`ask`, `tui`, `doctor` y `models` aceptan `--base-url <url>` y `--model <nombre>`;
+`DEEPSEEK_BASE_URL`/`DEEPSEEK_MODEL` hacen lo mismo desde el entorno. La
+validación estricta de modelos (nombres retirados, visión) y la tabla de precios
+solo aplican a `https://api.deepseek.com`.
+
+Ejemplo con un proveedor local de la red (clave en `DEEPSEEK_API_KEY`):
+
+```sh
+export DEEPSEEK_API_KEY=...
+clarkode models --base-url http://127.0.0.1:8090/v1
+clarkode ask --base-url http://127.0.0.1:8090/v1 --model mi-modelo --effort max "hola"
+```
 
 `--session <nombre>` usa `.clarkode/sessions/<nombre>/` (nombre `[A-Za-z0-9._-]`).
 Una sesión admite un solo escritor (`flock` sobre `.lock`).
@@ -115,6 +130,8 @@ Cada módulo tiene un contrato; se extiende implementándolo, no añadiendo capa
 | Medición en VPS de 128 MB | Requiere acceso al VPS. | Copiar el binario y `/usr/bin/time -v`. |
 | Smoke live en CI | Requiere `DEEPSEEK_API_KEY`; no se commitea una clave. | Variable de entorno en CI. |
 | Segundo wire/proveedor real | Se probó la costura (HTTP + SSE genérico + sesión componen para un payload ajeno a DeepSeek), pero `exchange()` aún llama a `deepseek` directamente y no hay usuario que lo pida. | Extraer un trait `Wire` de `exchange()` (~80 líneas) + módulo del proveedor. |
+| Dialecto Anthropic `/v1/messages` | Es otro wire completo (bloques, tool_result, eventos); el proveedor de ejemplo también habla OpenAI chat-completions, que es lo que usamos. | Módulo hermano de `deepseek` implementando el mismo contrato. |
+| `prompt_cache_key`/retention por proveedor | DeepSeek cachea automáticamente por prefijo; mandar campos extra a ciegas podría romper el otro proveedor. | Enviarlo solo cuando el endpoint lo anuncie, con un test por proveedor. |
 
 ## Métricas medidas (x86_64-unknown-linux-musl, release)
 

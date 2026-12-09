@@ -117,7 +117,8 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some("local") => local_mode(),
-        Some("doctor") => doctor_cmd(),
+        Some("doctor") => doctor_cmd(&args[1..]),
+        Some("models") => models_cmd(&args[1..]),
         Some("tui") => tui_cmd(&args[1..]),
         Some("ask") => ask_cmd(&args[1..]),
         None => repl(),
@@ -243,6 +244,7 @@ struct AskArgs {
     model: String,
     session: Option<String>,
     system_file: Option<PathBuf>,
+    base_url: Option<String>,
 }
 
 /// Pure rule shared by the agent and the TUI dispatcher tests.
@@ -271,7 +273,10 @@ fn parse_model(s: &str) -> Result<String> {
         .find(|(alias, _)| *alias == s)
         .map(|(_, model)| *model)
         .unwrap_or(s);
-    deepseek::validate_model(m)?;
+    // Other providers have arbitrary names; only DeepSeek's are known here.
+    if m.starts_with("deepseek") {
+        deepseek::validate_model(m)?;
+    }
     Ok(m.to_string())
 }
 
@@ -281,6 +286,7 @@ fn parse_ask(args: &[String]) -> Result<AskArgs> {
     let mut image = None;
     let mut session = None;
     let mut system_file = None;
+    let mut base_url = None;
     let mut model = default_model();
     let mut words = Vec::new();
     let mut i = 0;
@@ -309,6 +315,14 @@ fn parse_ask(args: &[String]) -> Result<AskArgs> {
                     Some(PathBuf::from(args.get(i).ok_or_else(|| {
                         Error::Config("--system-file needs a path".into())
                     })?));
+            }
+            "--base-url" => {
+                i += 1;
+                base_url = Some(
+                    args.get(i)
+                        .ok_or_else(|| Error::Config("--base-url needs a value".into()))?
+                        .clone(),
+                );
             }
             "--image" => {
                 i += 1;
@@ -341,6 +355,7 @@ fn parse_ask(args: &[String]) -> Result<AskArgs> {
         model,
         session,
         system_file,
+        base_url,
     })
 }
 
@@ -352,13 +367,20 @@ struct BaseUrl {
     host: String,
     port: u16,
     path: String,
+    tls: bool,
 }
 
 #[cfg(feature = "tls")]
 fn parse_base_url(s: &str) -> Result<BaseUrl> {
-    let rest = s
-        .strip_prefix("https://")
-        .ok_or_else(|| Error::Config(format!("unsupported base URL {s}: only https:// works")))?;
+    let (rest, tls, default_port) = if let Some(r) = s.strip_prefix("https://") {
+        (r, true, 443u16)
+    } else if let Some(r) = s.strip_prefix("http://") {
+        (r, false, 80u16)
+    } else {
+        return Err(Error::Config(format!(
+            "unsupported base URL {s}: use http:// or https://"
+        )));
+    };
     let (hostport, prefix) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, ""),
@@ -369,7 +391,7 @@ fn parse_base_url(s: &str) -> Result<BaseUrl> {
             p.parse::<u16>()
                 .map_err(|_| Error::Config(format!("bad port in {s}")))?,
         ),
-        None => (hostport, 443u16),
+        None => (hostport, default_port),
     };
     if host.is_empty() {
         return Err(Error::Config(format!("bad base URL {s}")));
@@ -377,8 +399,84 @@ fn parse_base_url(s: &str) -> Result<BaseUrl> {
     Ok(BaseUrl {
         host: host.to_string(),
         port,
-        path: format!("{}{}", prefix.trim_end_matches('/'), deepseek::CHAT_PATH),
+        path: chat_path(prefix),
+        tls,
     })
+}
+
+/// Join a base prefix with the chat path without duplicating `/v1`.
+#[cfg(feature = "tls")]
+fn chat_path(prefix: &str) -> String {
+    let p = prefix.trim_end_matches('/');
+    if p.ends_with("/v1") {
+        format!("{p}/chat/completions")
+    } else {
+        format!("{p}{}", deepseek::CHAT_PATH)
+    }
+}
+
+#[cfg(feature = "tls")]
+impl BaseUrl {
+    fn scheme(&self) -> &'static str {
+        if self.tls { "https" } else { "http" }
+    }
+
+    /// True only for the stock DeepSeek endpoint, where model names are known.
+    fn is_deepseek(&self) -> bool {
+        self.tls && self.port == 443 && self.host == "api.deepseek.com"
+    }
+
+    /// Sibling endpoint of the chat path, e.g. `/v1/models`.
+    fn endpoint(&self, tail: &str) -> String {
+        format!(
+            "{}{tail}",
+            self.path.strip_suffix("/chat/completions").unwrap_or("")
+        )
+    }
+}
+
+/// Plain or TLS stream, chosen by the base URL scheme.
+#[cfg(feature = "tls")]
+enum Conn {
+    Plain(std::net::TcpStream),
+    Tls(Box<transport::TlsStream>),
+}
+
+#[cfg(feature = "tls")]
+impl std::io::Read for Conn {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.read(buf),
+            Conn::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+#[cfg(feature = "tls")]
+impl std::io::Write for Conn {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.write(buf),
+            Conn::Tls(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Conn::Plain(s) => s.flush(),
+            Conn::Tls(s) => s.flush(),
+        }
+    }
+}
+
+#[cfg(feature = "tls")]
+fn connect_stream(base: &BaseUrl) -> std::io::Result<Conn> {
+    if base.tls {
+        transport::TlsStream::connect(&base.host, base.port, CONNECT_TIMEOUT, IDLE_TIMEOUT)
+            .map(|s| Conn::Tls(Box::new(s)))
+    } else {
+        transport::connect_plain(&base.host, base.port, CONNECT_TIMEOUT, IDLE_TIMEOUT)
+            .map(Conn::Plain)
+    }
 }
 
 #[cfg(feature = "tls")]
@@ -463,11 +561,15 @@ impl Agent {
         effort: Effort,
         session: &Path,
         system_file: Option<&Path>,
+        base_url: Option<&str>,
     ) -> Result<Agent> {
-        deepseek::validate_model(&model)?;
         let api_key = std::env::var("DEEPSEEK_API_KEY")
             .map_err(|_| Error::Config("DEEPSEEK_API_KEY is not set".into()))?;
-        let base = parse_base_url(&base_url_env())?;
+        let url = base_url.map(str::to_string).unwrap_or_else(base_url_env);
+        let base = parse_base_url(&url)?;
+        if base.is_deepseek() {
+            deepseek::validate_model(&model)?;
+        }
         let session = Session::open(session)?;
         let mut system = SYSTEM_PROMPT.to_string();
         let extra = match system_file {
@@ -775,12 +877,7 @@ impl Agent {
         content_length: u64,
         sink: &mut dyn FnMut(AgentEvent<'_>),
     ) -> Result<Sent> {
-        let stream = match transport::TlsStream::connect(
-            &self.base.host,
-            self.base.port,
-            CONNECT_TIMEOUT,
-            IDLE_TIMEOUT,
-        ) {
+        let stream = match connect_stream(&self.base) {
             Ok(s) => s,
             Err(e) => return retry_or_fatal(e),
         };
@@ -861,9 +958,14 @@ fn exchange<S: std::io::Read + std::io::Write>(
     on_delta: &mut dyn FnMut(Delta<'_>),
 ) -> Result<Sent> {
     let mut stream = std::io::BufWriter::with_capacity(WRITE_BUF, stream);
-    if let Err(e) =
-        transport::write_head(&mut stream, &base.host, &base.path, api_key, content_length)
-    {
+    if let Err(e) = transport::write_head(
+        &mut stream,
+        "POST",
+        &base.host,
+        &base.path,
+        api_key,
+        Some(content_length),
+    ) {
         return retry_or_fatal(e);
     }
     deepseek::write_request(
@@ -958,9 +1060,12 @@ fn exchange<S: std::io::Read + std::io::Write>(
     let (wire, calls, usage) = acc.finish()?;
     // Generation speed: completion tokens over the time they took to stream,
     // excluding connection setup and time-to-first-token.
+    // Below this window the response arrived buffered and the rate is noise.
+    const MIN_SPEED_WINDOW_S: f64 = 0.05;
     let speed = first_delta.and_then(|t| {
         let secs = t.elapsed().as_secs_f64();
-        (secs > 0.0 && usage.completion_tokens > 0).then(|| usage.completion_tokens as f64 / secs)
+        (secs >= MIN_SPEED_WINDOW_S && usage.completion_tokens > 0)
+            .then(|| usage.completion_tokens as f64 / secs)
     });
     Ok(Sent::Done(wire, calls, usage, speed))
 }
@@ -972,6 +1077,7 @@ fn retry_or_fatal(e: std::io::Error) -> Result<Sent> {
     }
     use std::io::ErrorKind::*;
     match e.kind() {
+        Interrupted if transport::cancelled() => Err(Error::Cancelled),
         ConnectionRefused | ConnectionReset | BrokenPipe | TimedOut | UnexpectedEof
         | WouldBlock => Ok(Sent::Retry {
             status: None,
@@ -983,30 +1089,135 @@ fn retry_or_fatal(e: std::io::Error) -> Result<Sent> {
 }
 
 #[cfg(feature = "tls")]
-fn doctor_cmd() -> Result<()> {
+fn doctor_cmd(args: &[String]) -> Result<()> {
+    let mut model = default_model();
+    let mut base_url = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--base-url" => {
+                i += 1;
+                base_url = Some(
+                    args.get(i)
+                        .ok_or_else(|| Error::Config("--base-url needs a value".into()))?
+                        .clone(),
+                );
+            }
+            "--model" => {
+                i += 1;
+                model = parse_model(
+                    args.get(i)
+                        .ok_or_else(|| Error::Config("--model needs a value".into()))?,
+                )?;
+            }
+            other => return Err(Error::Config(format!("unknown doctor option {other}"))),
+        }
+        i += 1;
+    }
     transport::install()?;
-    let model = default_model();
-    deepseek::validate_model(&model)?;
-    let base = parse_base_url(&base_url_env())?;
+    let url = base_url.unwrap_or_else(base_url_env);
+    let base = parse_base_url(&url)?;
+    if base.is_deepseek() {
+        deepseek::validate_model(&model)?;
+    }
     let key = std::env::var_os("DEEPSEEK_API_KEY").is_some();
     let started = Instant::now();
-    let stream =
-        transport::TlsStream::connect(&base.host, base.port, CONNECT_TIMEOUT, IDLE_TIMEOUT)?;
+    let stream = connect_stream(&base)?;
     let elapsed = started.elapsed();
     drop(stream);
     println!("model: {model}");
-    println!("base: https://{}:{}{}", base.host, base.port, base.path);
+    println!(
+        "base: {}://{}:{}{}",
+        base.scheme(),
+        base.host,
+        base.port,
+        base.path
+    );
     println!("session: {}", session_dir(None).display());
     println!("api key: {}", if key { "present" } else { "MISSING" });
-    println!("tls: ok, handshake completo en {elapsed:?}");
+    println!(
+        "{}: ok, conectado en {elapsed:?}",
+        if base.tls { "tls" } else { "http" }
+    );
     Ok(())
 }
 
 #[cfg(not(feature = "tls"))]
-fn doctor_cmd() -> Result<()> {
+fn doctor_cmd(_args: &[String]) -> Result<()> {
     Err(Error::Config(
         "this build is local-only (no tls); use: clarkode local".into(),
     ))
+}
+
+/// Parse an OpenAI-style model listing: `{"data":[{"id":"..."}]}`.
+#[cfg(feature = "tls")]
+fn parse_models(body: &[u8]) -> Result<Vec<String>> {
+    let v: serde_json::Value = serde_json::from_slice(body)?;
+    let ids = v["data"]
+        .as_array()
+        .ok_or_else(|| Error::Protocol("model listing without data array".into()))?
+        .iter()
+        .filter_map(|m| m["id"].as_str().map(str::to_string))
+        .collect();
+    Ok(ids)
+}
+
+#[cfg(feature = "tls")]
+fn models_cmd(args: &[String]) -> Result<()> {
+    transport::install()?;
+    let mut base_url = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--base-url" => {
+                i += 1;
+                base_url = Some(
+                    args.get(i)
+                        .ok_or_else(|| Error::Config("--base-url needs a value".into()))?
+                        .clone(),
+                );
+            }
+            other => return Err(Error::Config(format!("unknown models option {other}"))),
+        }
+        i += 1;
+    }
+    let url = base_url.unwrap_or_else(base_url_env);
+    let base = parse_base_url(&url)?;
+    let api_key = std::env::var("DEEPSEEK_API_KEY")
+        .map_err(|_| Error::Config("DEEPSEEK_API_KEY is not set".into()))?;
+    let mut stream = connect_stream(&base)?;
+    transport::write_head(
+        &mut stream,
+        "GET",
+        &base.host,
+        &base.endpoint("/models"),
+        &api_key,
+        None,
+    )?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream);
+    let head = transport::read_head(&mut reader)?;
+    let mut body = transport::Body::new(&mut reader, &head);
+    let text = transport::read_body_capped(&mut body, 256 * 1024)?;
+    if head.status != 200 {
+        return Err(Error::Http {
+            status: head.status,
+            body: String::from_utf8_lossy(&text).into_owned(),
+        });
+    }
+    let models = parse_models(&text)?;
+    for id in &models {
+        println!("{id}");
+    }
+    eprintln!(
+        "{} modelos en {}://{}:{}{}",
+        models.len(),
+        base.scheme(),
+        base.host,
+        base.port,
+        base.endpoint("/models")
+    );
+    Ok(())
 }
 
 #[cfg(feature = "tls")]
@@ -1040,9 +1251,18 @@ fn tui_cmd(args: &[String]) -> Result<()> {
     let mut effort = Effort::High;
     let mut session: Option<String> = None;
     let mut system_file: Option<PathBuf> = None;
+    let mut base_url: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--base-url" => {
+                i += 1;
+                base_url = Some(
+                    args.get(i)
+                        .ok_or_else(|| Error::Config("--base-url needs a value".into()))?
+                        .clone(),
+                );
+            }
             "--model" => {
                 i += 1;
                 model = parse_model(
@@ -1084,6 +1304,7 @@ fn tui_cmd(args: &[String]) -> Result<()> {
         effort,
         &session_dir(session.as_deref()),
         system_file.as_deref(),
+        base_url.as_deref(),
     )?;
     tui::run(&mut agent)
 }
@@ -1097,6 +1318,7 @@ fn ask_cmd(args: &[String]) -> Result<()> {
         a.effort,
         &session_dir(a.session.as_deref()),
         a.system_file.as_deref(),
+        a.base_url.as_deref(),
     )?;
     let mut sink = cli_sink();
     agent.user_turn(&a.prompt, a.image.as_deref(), &mut sink)
@@ -1106,7 +1328,7 @@ fn ask_cmd(args: &[String]) -> Result<()> {
 fn repl() -> Result<()> {
     transport::install()?;
     let model = default_model();
-    let mut agent = Agent::new(model, Effort::High, &session_dir(None), None)?;
+    let mut agent = Agent::new(model, Effort::High, &session_dir(None), None, None)?;
     let mut sink = cli_sink();
     let stdin = std::io::stdin();
     let mut line = String::new();
@@ -1137,6 +1359,13 @@ fn tui_cmd(_args: &[String]) -> Result<()> {
 
 #[cfg(not(feature = "tls"))]
 fn ask_cmd(_args: &[String]) -> Result<()> {
+    Err(Error::Config(
+        "this build is local-only (no tls); use: clarkode local".into(),
+    ))
+}
+
+#[cfg(not(feature = "tls"))]
+fn models_cmd(_args: &[String]) -> Result<()> {
     Err(Error::Config(
         "this build is local-only (no tls); use: clarkode local".into(),
     ))
@@ -1209,7 +1438,18 @@ mod tests {
         assert_eq!(b.host, "example.com");
         assert_eq!(b.port, 8443);
         assert_eq!(b.path, "/prefix/v1/chat/completions");
-        assert!(parse_base_url("http://example.com").is_err());
+        assert!(b.tls && !b.is_deepseek());
+        // Plain HTTP is a first-class provider now.
+        let b = parse_base_url("http://107.173.248.231:8090/v1").unwrap();
+        assert!(!b.tls, "plain http");
+        assert_eq!(b.host, "107.173.248.231");
+        assert_eq!(b.port, 8090);
+        assert_eq!(b.path, "/v1/chat/completions", "no doubled /v1");
+        assert_eq!(b.endpoint("/models"), "/v1/models");
+        assert!(!b.is_deepseek());
+        let b = parse_base_url("http://example.com").unwrap();
+        assert_eq!(b.port, 80, "http default port");
+        assert!(parse_base_url("ftp://example.com").is_err());
     }
 
     #[test]
@@ -1359,6 +1599,7 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port: addr.port(),
                 path: deepseek::CHAT_PATH.into(),
+                tls: false,
             };
             let len = deepseek::request_len(
                 system,
@@ -1549,6 +1790,7 @@ mod tests {
             host: "127.0.0.1".into(),
             port: addr.port(),
             path: deepseek::CHAT_PATH.into(),
+            tls: false,
         };
         let mut statuses = Vec::new();
         let out = with_retry(

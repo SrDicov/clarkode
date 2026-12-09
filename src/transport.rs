@@ -139,26 +139,52 @@ pub struct Head {
 #[cfg(feature = "tls")]
 pub const USER_AGENT: &str = concat!("clarkode/", env!("CARGO_PKG_VERSION"));
 
+/// Write an HTTP/1.1 head. `body_len` is `Some` for requests with a body.
 #[cfg(feature = "tls")]
 pub fn write_head<W: Write>(
     w: &mut W,
+    method: &str,
     host: &str,
     path: &str,
     api_key: &str,
-    content_length: u64,
+    body_len: Option<u64>,
 ) -> io::Result<()> {
     write!(
         w,
-        "POST {path} HTTP/1.1\r\n\
+        "{method} {path} HTTP/1.1\r\n\
          Host: {host}\r\n\
          User-Agent: {USER_AGENT}\r\n\
          Authorization: Bearer {api_key}\r\n\
          Accept: text/event-stream\r\n\
-         Accept-Encoding: identity\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {content_length}\r\n\
-         Connection: keep-alive\r\n\r\n"
-    )
+         Accept-Encoding: identity\r\n"
+    )?;
+    if let Some(len) = body_len {
+        write!(
+            w,
+            "Content-Type: application/json\r\nContent-Length: {len}\r\n"
+        )?;
+    }
+    write!(w, "Connection: keep-alive\r\n\r\n")
+}
+
+/// Plain-TCP connection with the same timeout policy as the TLS one.
+#[cfg(feature = "tls")]
+pub fn connect_plain(
+    host: &str,
+    port: u16,
+    connect_timeout: Duration,
+    idle_timeout: Duration,
+) -> io::Result<std::net::TcpStream> {
+    use std::net::ToSocketAddrs;
+    let addr = (host, port)
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address for host"))?;
+    let sock = std::net::TcpStream::connect_timeout(&addr, connect_timeout)?;
+    sock.set_read_timeout(Some(idle_timeout))?;
+    sock.set_write_timeout(Some(idle_timeout))?;
+    sock.set_nodelay(true)?;
+    Ok(sock)
 }
 
 /// Chunk copied between the socket/TLS layer and the caller's buffer.

@@ -31,8 +31,10 @@ pub fn validate_model(model: &str) -> Result<()> {
     }
 }
 
+/// Only the pro model is known to reject images; other providers are
+/// assumed to support them (a wrong assumption fails loudly at the API).
 pub fn supports_vision(model: &str) -> bool {
-    model == MODEL_FLASH
+    model != MODEL_PRO
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -354,6 +356,8 @@ struct WireUsage {
     prompt_cache_miss_tokens: u32,
     #[serde(default)]
     completion_tokens_details: Option<CompletionDetails>,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptDetails>,
 }
 
 #[derive(Deserialize, Default)]
@@ -362,8 +366,20 @@ struct CompletionDetails {
     reasoning_tokens: u32,
 }
 
+/// OpenAI-style cache report: providers other than DeepSeek put the hit here.
+#[derive(Deserialize, Default)]
+struct PromptDetails {
+    #[serde(default)]
+    cached_tokens: u32,
+}
+
 impl From<WireUsage> for Usage {
     fn from(u: WireUsage) -> Self {
+        let hit = u.prompt_cache_hit_tokens.max(
+            u.prompt_tokens_details
+                .map(|d| d.cached_tokens)
+                .unwrap_or(0),
+        );
         Usage {
             prompt_tokens: u.prompt_tokens,
             completion_tokens: u.completion_tokens,
@@ -371,8 +387,14 @@ impl From<WireUsage> for Usage {
                 .completion_tokens_details
                 .map(|d| d.reasoning_tokens)
                 .unwrap_or(0),
-            cache_hit: u.prompt_cache_hit_tokens,
-            cache_miss: u.prompt_cache_miss_tokens,
+            cache_hit: hit,
+            cache_miss: if u.prompt_cache_miss_tokens > 0 {
+                u.prompt_cache_miss_tokens
+            } else if hit > 0 {
+                u.prompt_tokens.saturating_sub(hit)
+            } else {
+                0
+            },
         }
     }
 }
@@ -781,7 +803,15 @@ mod tests {
         });
 
         let mut sock = TcpStream::connect(addr).unwrap();
-        write_head(&mut sock, "127.0.0.1", "/otro/proveedor", "k", 0).unwrap();
+        write_head(
+            &mut sock,
+            "POST",
+            "127.0.0.1",
+            "/otro/proveedor",
+            "k",
+            Some(0),
+        )
+        .unwrap();
         sock.flush().unwrap();
         let mut r = BufReader::new(sock);
         let head = read_head(&mut r).unwrap();
@@ -973,6 +1003,19 @@ mod tests {
             &*wire.reasoning_json.unwrap(),
             br#""reasoning_content":"think ""#
         );
+    }
+
+    #[test]
+    fn openai_style_cached_tokens_are_counted() {
+        let mut acc = TurnAccumulator::default();
+        acc.on_event(&chunk(r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":80}}}"#)).unwrap();
+        let (_, _, usage) = acc.finish().unwrap();
+        assert_eq!(usage.cache_hit, 80, "cached_tokens fallback");
+        // DeepSeek's own field wins when both are present.
+        let mut acc = TurnAccumulator::default();
+        acc.on_event(&chunk(r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_cache_hit_tokens":90,"prompt_cache_miss_tokens":10,"prompt_tokens_details":{"cached_tokens":80}}}"#)).unwrap();
+        let (_, _, usage) = acc.finish().unwrap();
+        assert_eq!(usage.cache_hit, 90);
     }
 
     #[test]
