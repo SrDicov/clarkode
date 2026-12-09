@@ -4,6 +4,8 @@
 pub enum Key {
     Char(char),
     Enter,
+    /// Ctrl-J or a modified Enter: a line break inside the composer.
+    Newline,
     Backspace,
     Delete,
     Left,
@@ -85,7 +87,8 @@ pub fn parse_key(input: &[u8]) -> Option<(Key, usize)> {
         0x17 => (Key::CtrlW, 1),
         0x1a => (Key::CtrlZ, 1),
         0x0f => (Key::CtrlO, 1),
-        b'\r' | b'\n' => (Key::Enter, 1),
+        b'\r' => (Key::Enter, 1),
+        b'\n' => (Key::Newline, 1),
         0x7f | 0x08 => (Key::Backspace, 1),
         b'\t' => (Key::Tab, 1),
         0x1b => {
@@ -118,7 +121,23 @@ pub fn parse_key(input: &[u8]) -> Option<(Key, usize)> {
                 return Some((Key::Mouse(mouse), end + 1));
             }
             // CSI / SS3 sequences; bare ESC when nothing follows.
+            // Kitty keyboard (CSI u) is parsed when a terminal sends it; the
+            // protocol is only enabled for terminals on the allowlist.
+            if input.starts_with(b"\x1b[")
+                && let Some(end) = input.iter().position(|b| *b == b'u')
+            {
+                let body = std::str::from_utf8(&input[2..end]).unwrap_or("");
+                let mut it = body.split(';');
+                let code: u32 = it.next().and_then(|c| c.parse().ok()).unwrap_or(27);
+                let key = match code {
+                    13 => Key::Newline,
+                    27 => Key::Esc,
+                    c => char::from_u32(c).map(Key::Char).unwrap_or(Key::Esc),
+                };
+                return Some((key, end + 1));
+            }
             let seq: &[(&[u8], Key)] = &[
+                (b"\x1b\r", Key::Newline),
                 (b"\x1b[A", Key::Up),
                 (b"\x1b[B", Key::Down),
                 (b"\x1b[C", Key::Right),
@@ -171,6 +190,18 @@ mod tests {
             Key::Char(c) => c,
             other => panic!("expected char, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn newline_keys() {
+        assert_eq!(parse_key(b"\r").unwrap().0, Key::Enter);
+        assert_eq!(parse_key(b"\n").unwrap().0, Key::Newline, "Ctrl-J");
+        assert_eq!(parse_key(b"\x1b\r").unwrap().0, Key::Newline, "Alt+Enter");
+        // Kitty CSI-u: 13 with any modifier is a newline.
+        assert_eq!(parse_key(b"\x1b[13;2u").unwrap().0, Key::Newline);
+        assert_eq!(parse_key(b"\x1b[13;3u").unwrap().0, Key::Newline);
+        assert_eq!(parse_key(b"\x1b[97u").unwrap().0, Key::Char('a'));
+        assert_eq!(parse_key(b"\x1b[27u").unwrap().0, Key::Esc);
     }
 
     #[test]

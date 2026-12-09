@@ -128,8 +128,18 @@ impl Tui {
                 } else {
                     "  "
                 };
-                let shown = if display_cols(l) > avail {
-                    l.chars().skip(display_cols(l) - avail).collect()
+                // A paste token is shown as its label, not as its content.
+                let l: String = l
+                    .chars()
+                    .map(|c| match Self::paste_token(c) {
+                        Some(i) if i < self.pastes.len() => {
+                            format!("[pasted {} lines]", self.pastes[i].lines().count().max(1))
+                        }
+                        _ => c.to_string(),
+                    })
+                    .collect();
+                let shown = if display_cols(&l) > avail {
+                    l.chars().skip(display_cols(&l) - avail).collect()
                 } else {
                     l.clone()
                 };

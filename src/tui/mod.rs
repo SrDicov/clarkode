@@ -39,6 +39,9 @@ const MAX_KEY_SEQ: usize = 8;
 const PASTE_WATCHDOG: Duration = Duration::from_millis(100);
 /// Cap for one pasted text.
 const MAX_PASTE: usize = 1 << 20;
+/// Private-use range used for atomic paste tokens (one char each).
+const PASTE_BASE: u32 = 0xE000;
+const MAX_PASTES: usize = 6400;
 /// Every VT mode the TUI can enable, disabled in reverse order. Unsupported
 /// modes are ignored by the terminal, so this is always safe to emit.
 const TEARDOWN: &[u8] =
@@ -118,6 +121,17 @@ impl Block {
             self.head.min(self.lines.len())
         }
     }
+}
+
+/// Terminals where the Kitty keyboard protocol is safe to enable. `foot` is
+/// not on the list: CSI-u is parsed if it arrives, but we do not push a mode
+/// that terminal may only half support. Env only, never a query.
+fn kitty_allowlisted(term: &str, program: &str) -> bool {
+    let term = term.to_ascii_lowercase();
+    let program = program.to_ascii_lowercase();
+    ["kitty", "wezterm", "ghostty"]
+        .iter()
+        .any(|t| term.contains(t) || program.contains(t))
 }
 
 fn take_resized() -> bool {
@@ -218,6 +232,8 @@ pub struct Tui {
     queued: Vec<Key>,
     /// Selected row of the `/` popup.
     popup_sel: usize,
+    /// Large pasted texts, referenced from the composer by one sentinel char.
+    pastes: Vec<String>,
     frame_buf: String,
     draw_error: Option<io::Error>,
 }
@@ -244,6 +260,7 @@ impl Tui {
             pending_input: Vec::new(),
             queued: Vec::new(),
             popup_sel: 0,
+            pastes: Vec::new(),
             frame_buf: String::new(),
             draw_error: None,
         }
@@ -370,6 +387,33 @@ impl Tui {
         for c in s.chars() {
             self.input.insert(self.cursor, c);
             self.cursor += 1;
+        }
+    }
+
+    /// Short pastes go in literally; a big one becomes one atomic token that
+    /// a single backspace removes and that expands again on submit.
+    pub fn insert_paste(&mut self, text: &str) {
+        let idx = self.pastes.len();
+        if (text.lines().count() > 5 || text.len() > 2048) && idx < MAX_PASTES {
+            let c = char::from_u32(PASTE_BASE + idx as u32).unwrap_or('¶');
+            self.pastes.push(text.to_string());
+            self.input.insert(self.cursor, c);
+            self.cursor += 1;
+        } else {
+            self.insert_text(text);
+        }
+    }
+
+    fn paste_token(c: char) -> Option<usize> {
+        let idx = (c as u32).checked_sub(PASTE_BASE)? as usize;
+        (idx < MAX_PASTES).then_some(idx)
+    }
+
+    /// The text behind a sentinel, or the char itself.
+    fn expand(&self, c: char) -> String {
+        match Self::paste_token(c) {
+            Some(i) if i < self.pastes.len() => self.pastes[i].clone(),
+            _ => c.to_string(),
         }
     }
 
@@ -566,6 +610,11 @@ impl Tui {
                 self.scroll = self.scroll.saturating_sub(SCROLL_STEP);
                 Action::None
             }
+            Key::Newline => {
+                self.input.insert(self.cursor, '\n');
+                self.cursor += 1;
+                Action::None
+            }
             Key::Enter => {
                 if self.input.is_empty() {
                     Action::None
@@ -608,7 +657,8 @@ impl Tui {
     }
 
     pub fn take_prompt(&mut self) -> String {
-        let prompt: String = self.input.iter().collect();
+        let prompt: String = self.input.iter().map(|c| self.expand(*c)).collect();
+        self.pastes.clear();
         self.history.push(prompt.clone());
         if self.history.len() > MAX_HISTORY {
             self.history.drain(..self.history.len() - MAX_HISTORY);
@@ -679,6 +729,13 @@ impl Terminal {
         term.update_size();
         let mut out = io::stdout();
         out.write_all(b"\x1b[?1049h\x1b[?25h\x1b[2J\x1b[?2004h\x1b[?1000h\x1b[?1006h")?;
+        if kitty_allowlisted(
+            &std::env::var("TERM").unwrap_or_default(),
+            &std::env::var("TERM_PROGRAM").unwrap_or_default(),
+        ) {
+            // Disambiguated keys, so Shift+Enter is a real newline.
+            out.write_all(b"\x1b[>1u")?;
+        }
         out.flush()?;
         Ok(term)
     }
@@ -1052,7 +1109,7 @@ pub fn run(agent: &mut Agent) -> Result<()> {
         let key = match term.read_event() {
             Ok(Event::Key(k)) => k,
             Ok(Event::Paste(text)) => {
-                tui.insert_text(&text);
+                tui.insert_paste(&text);
                 continue;
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -1452,6 +1509,32 @@ mod tests {
             press: true,
             motion: false,
         }
+    }
+
+    #[test]
+    fn long_pastes_are_one_atomic_token() {
+        let mut t = Tui::new("h".into());
+        let big = "linea\n".repeat(10);
+        t.insert_paste(&big);
+        assert_eq!(t.input.len(), 1, "one sentinel char");
+        let shown = t.composer_rows(40).join("\n");
+        assert!(shown.contains("[pasted 10 lines]"), "{shown}");
+        t.handle_key(Key::Backspace);
+        assert!(t.input.is_empty(), "one backspace removes the paste");
+        t.insert_paste(&big);
+        assert_eq!(t.take_prompt(), big, "expanded on submit");
+        assert!(t.pastes.is_empty(), "no leak after submit");
+        t.insert_paste("dos\nlineas");
+        assert!(t.input.len() > 1, "short pastes stay literal");
+    }
+
+    #[test]
+    fn kitty_keyboard_only_on_known_terminals() {
+        assert!(kitty_allowlisted("xterm-kitty", ""));
+        assert!(kitty_allowlisted("", "WezTerm"));
+        assert!(kitty_allowlisted("xterm-ghostty", ""));
+        assert!(!kitty_allowlisted("foot", ""), "foot is not assumed");
+        assert!(!kitty_allowlisted("xterm-256color", ""));
     }
 
     #[test]

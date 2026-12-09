@@ -20,7 +20,7 @@ Perfil release: `opt-level="s"`, `lto="fat"`, `codegen-units=1`,
 export DEEPSEEK_API_KEY=...
 clarkode ask "explica este repositorio"      # un turno con tools
 clarkode tui                                # TUI de pantalla completa (una hebra, ANSI)
-clarkode                                    # REPL
+clarkode                                    # TUI en un terminal; con pipe, un turno
 clarkode doctor                             # valida clave, modelo, URL y conectividad
 clarkode models                             # GET /v1/models del endpoint configurado
 clarkode local                              # sin red: JSONL {"tool":..,"args":..}
@@ -62,8 +62,15 @@ existe. `--system-file <ruta>` reemplaza esa lectura: nunca se cargan ambos.
 `/help`, `/model <flash|pro>`, `/effort <none|low|high|max>`, `/status`,
 `/plan [on|off|toggle]`, `/session [list|<nombre>|new <nombre>]`,
 `/rename <viejo> <nuevo>`, `/models` (lista del endpoint con contexto, salida,
-modalidades y flags; `*` marca el modelo actual),
-`/undo`, `/compact`, `/clear`, `/exit`.
+modalidades y flags; `*` marca el modelo actual), `/img <ruta>` (preview PNG en
+half-blocks o tarjeta), `/undo`, `/compact`, `/clear`, `/exit`.
+
+Teclear `/` abre un popup filtrable de comandos: Tab completa, ↑/↓ eligen,
+Esc limpia. El editor acepta paste multilínea (DEC 2004 con watchdog; un paste
+grande entra como un token atómico `[pasted N lines]`), crece de 1 a 6 filas y
+`Ctrl-J`/`Alt+Enter` insertan salto de línea. Con ratón (SGR 1000/1006): rueda
+desplaza el transcript, clic pliega/despliega bloques de tool y `[copy]` copia
+bloques de código por OSC 52; Shift+arrastrar conserva la selección nativa.
 
 `/plan` es un modo de sesión de solo lectura: `bash`, `write_file` y
 `edit_file` se rechazan en el dispatcher; `read_file` y `list_dir` siguen
@@ -147,8 +154,11 @@ nuevo es un módulo más una entrada en `NAMES`/`open()`.
 - `src/session.rs` - `events.jsonl` append-only, replay tolerante a torn write, result store FIFO.
 - `src/tools.rs` - dispatch estático: `bash`, `read_file`, `list_dir`, `write_file`, `edit_file`.
 - `src/channels.rs` - bots de chat: trait `Channel`, adaptador de Telegram (Bot API oficial) y registro de plataformas.
-- `src/tui.rs` - TUI mínima sobre libc + ANSI (sin ratatui/crossterm): pantalla
-  alternativa, modo raw, viewport con scroll, editor de línea e historial.
+- `src/tui/` - TUI mínima sobre libc + ANSI (sin ratatui/crossterm):
+  `mod.rs` (estado, comandos, bucle), `render.rs` (regiones, frame, footer,
+  hit-testing de ratón), `input.rs` (teclas, paste, ratón SGR), `markdown.rs`
+  (renderizador puro + lexer por perfiles), `media.rs` (PNG acotado y
+  half-blocks), `theme.rs` (paleta única).
 
 ## Costuras de extensión
 
@@ -169,10 +179,16 @@ Cada módulo tiene un contrato; se extiende implementándolo, no añadiendo capa
 - Resultados de tool de hasta 16 KiB inline; el resto a `results/<id>.txt` con
   preview cabeza+cola y presupuesto FIFO de 64 MiB.
 - La forma de wire es solo OpenAI-compatible chat completions.
-- Sin scroll durante streaming: el bucle corre en un hilo.
+- El scroll durante streaming sí funciona (stdin se multiplexa en el mismo
+  `poll(2)`), pero solo PgUp/PgDn/rueda/Ctrl-O se aplican en vivo; el resto de
+  teclas se encola hasta el final del turno.
 - `/session` en la TUI lista y cambia sesiones bajo el mismo `.lock`; no hay
   preview ni borrado desde la TUI.
-- Ancho de glifos por número de `char`: CJK/emoji anchos descuadran la alineación.
+- Ancho real de glifos en el transcript y el composer; el preview del stream en
+  crudo aún cuenta caracteres, así que un emoji ancho puede descuadrar mientras
+  llega y se corrige al cerrarse el bloque.
+- Kitty keyboard: CSI-u se parsea siempre, pero el modo solo se activa en kitty,
+  WezTerm y Ghostty (allowlist); `foot` se queda con Ctrl-J/Alt+Enter.
 - Las imágenes se reenvían en base64 en cada request; `events.jsonl` guarda solo ruta y tamaño.
 - `reasoning_content` se conserva en el sub-turno de tools y se suelta al
   siguiente turno de usuario: ahorra RAM, pero puede costar cache hit.
@@ -200,7 +216,8 @@ Cada módulo tiene un contrato; se extiende implementándolo, no añadiendo capa
 
 ## Métricas medidas (x86_64-unknown-linux-musl, release)
 
-- Binario estático stripped: **~1,65 MiB** (objetivo <2 MiB, límite 5 MiB).
-- Cold start `--version`: **1 ms**.
-- VmHWM: **~1 MB** en TUI/local idle; **1,5-2 MB** en turnos con TLS,
+- Binario estático stripped: **1,83 MiB** (objetivo <2,5 MiB de la spec TUI,
+  límite 5 MiB).
+- Cold start `--version`: **1 ms** (10 corridas).
+- VmHWM: **1.220 KiB** en TUI idle; **1.860 KiB** en un turno live con TLS,
   streaming y tool calling.
