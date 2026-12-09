@@ -156,11 +156,22 @@ a regex tokenizer for 8 languages, `syntax.ts:12-117`.)
 ## 8. Media (`media.rs`)
 
 - Images (PNG only in v1): a minimal decoder - zlib inflate (stored, fixed and
-  dynamic Huffman), PNG filters 0-4, 8-bit RGB/RGBA/gray - downscaled to at
-  most the visible cell box, painted with `▀`/`▄` half-blocks and truecolor.
-  Decoded once per path+size+mtime+width into a small LRU (8 entries), never
-  per frame. Kitty graphics (only when the terminal is in the known list)
-  transmits the file once and paints placeholders; Sixel is not implemented.
+  dynamic Huffman), PNG filters 0-4, 8-bit RGB/RGBA/gray, non-interlaced only -
+  downscaled to at most the visible cell box, painted with `▀`/`▄` half-blocks
+  and truecolor. Decoded once per path+size+mtime+width into a small LRU
+  (8 entries), never per frame. Kitty graphics (only when the terminal is in
+  the known list) transmits the file once and paints placeholders; Sixel is
+  not implemented.
+- Decoder hardening (mandatory): a decompression bomb must be impossible -
+  reject any IDAT stream that expands past 16 MiB or any image past
+  4096x4096 px, before allocating pixel buffers; reject interlaced PNG,
+  bit depths other than 8, and unknown chunk types; the decoder is part of
+  the deterministic 5000-iteration fuzz gate. Every rejection (JPEG, WebP,
+  GIF, interlaced PNG, malformed data, limit hit) falls back to the metadata
+  card `▧ name · WxH · size`, never an error and never a panic.
+- `foot` note: Sixel/OSC 52 may be announced at runtime (DA1) even when
+  terminfo does not list them; v1 does not depend on either - half-blocks
+  TrueColor are the universal path and capability gates are env-only.
 - Any other format (JPEG/WebP/GIF/PDF/audio/video) renders a metadata card:
   `▧ name · type · size` with an OSC 8 `file://` link and `[open]` running
   `xdg-open` (only on click). No ffmpeg, no SDL, no image crate.
