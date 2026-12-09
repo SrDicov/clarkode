@@ -1,0 +1,500 @@
+//! Append-only session log and the external result store.
+
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::core::{
+    Error, ImageRef, MAX_HISTORY_BYTES, RESULTS_BUDGET, Result, Role, StoredMessage,
+    json_escape_into,
+};
+
+pub struct Session {
+    pub dir: PathBuf,
+    pub seq: u32,
+    pub messages: Vec<StoredMessage>,
+    log: File,
+    next_result: u64,
+    results_bytes: u64,
+    results_budget: u64,
+    history_bytes: u64,
+    history_limit: u64,
+}
+
+pub fn mime_for(path: &Path) -> Box<str> {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png".into(),
+        Some("jpg" | "jpeg") => "image/jpeg".into(),
+        Some("gif") => "image/gif".into(),
+        Some("webp") => "image/webp".into(),
+        _ => "application/octet-stream".into(),
+    }
+}
+
+#[derive(Deserialize)]
+struct LogLine {
+    seq: u32,
+    kind: String,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    wire: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
+    image: Option<String>,
+    #[serde(default)]
+    image_size: Option<u64>,
+}
+
+fn parse_log_line(line: &[u8]) -> Result<Option<StoredMessage>> {
+    let l: LogLine = serde_json::from_slice(line)?;
+    if l.kind != "msg" {
+        return Ok(None);
+    }
+    let role = l
+        .role
+        .as_deref()
+        .and_then(Role::parse)
+        .ok_or_else(|| Error::Session("missing or unknown role".into()))?;
+    let wire = l
+        .wire
+        .ok_or_else(|| Error::Session("missing wire".into()))?
+        .into_bytes()
+        .into_boxed_slice();
+    let reasoning = l.reasoning.map(|r| r.into_bytes().into_boxed_slice());
+    let image = l.image.map(|p| {
+        let path = PathBuf::from(p);
+        let mime = mime_for(&path);
+        ImageRef {
+            path,
+            size: l.image_size.unwrap_or(0),
+            mime,
+        }
+    });
+    Ok(Some(StoredMessage {
+        seq: l.seq,
+        role,
+        wire,
+        reasoning,
+        image,
+    }))
+}
+
+/// Replay the log. A torn final line is discarded; corruption mid-file is an
+/// error naming the line number.
+pub fn replay(path: &Path) -> Result<Vec<StoredMessage>> {
+    let f = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut r = BufReader::new(f);
+    let mut out = Vec::new();
+    let mut line = Vec::new();
+    let mut lineno = 0u32;
+    loop {
+        line.clear();
+        if r.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        lineno += 1;
+        if line.last() != Some(&b'\n') {
+            break; // torn write: the only line allowed to be incomplete
+        }
+        match parse_log_line(&line) {
+            Ok(Some(m)) => out.push(m),
+            Ok(None) => {}
+            Err(e) => return Err(Error::Session(format!("events.jsonl line {lineno}: {e}"))),
+        }
+    }
+    Ok(out)
+}
+
+impl Session {
+    pub fn open(dir: &Path) -> Result<Session> {
+        Self::open_with_budget(dir, RESULTS_BUDGET)
+    }
+
+    pub fn open_with_budget(dir: &Path, results_budget: u64) -> Result<Session> {
+        let results = dir.join("results");
+        std::fs::create_dir_all(&results)?;
+        std::fs::create_dir_all(dir.join("tmp"))?;
+        let log_path = dir.join("events.jsonl");
+        let messages = replay(&log_path)?;
+        let seq = messages.last().map(|m| m.seq + 1).unwrap_or(1);
+        let log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)?;
+        // One writer per session: two processes appending lines would corrupt the log.
+        if unsafe { libc::flock(log.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(Error::Session(format!(
+                "{} is locked by another process",
+                log_path.display()
+            )));
+        }
+        let mut max_id = 0u64;
+        let mut results_bytes = 0u64;
+        for entry in std::fs::read_dir(&results)? {
+            let entry = entry?;
+            if let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.strip_suffix(".txt"))
+                .and_then(|n| n.parse::<u64>().ok())
+            {
+                max_id = max_id.max(id);
+                results_bytes += entry.metadata()?.len();
+            }
+        }
+        let history_bytes = messages
+            .iter()
+            .map(|m| (m.wire.len() + m.reasoning.as_ref().map(|r| r.len()).unwrap_or(0)) as u64)
+            .sum();
+        Ok(Session {
+            dir: dir.to_path_buf(),
+            seq,
+            messages,
+            log,
+            next_result: max_id + 1,
+            results_bytes,
+            results_budget,
+            history_bytes,
+            history_limit: MAX_HISTORY_BYTES,
+        })
+    }
+
+    fn log_line(&self, m: &StoredMessage) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(br#"{"seq":"#);
+        out.extend_from_slice(m.seq.to_string().as_bytes());
+        out.extend_from_slice(br#","kind":"msg","role":"#);
+        json_escape_into(m.role.as_str(), &mut out);
+        out.extend_from_slice(br#","wire":"#);
+        json_escape_into(std::str::from_utf8(&m.wire).unwrap_or(""), &mut out);
+        if let Some(r) = &m.reasoning {
+            out.extend_from_slice(br#","reasoning":"#);
+            json_escape_into(std::str::from_utf8(r).unwrap_or(""), &mut out);
+        }
+        if let Some(img) = &m.image {
+            out.extend_from_slice(br#","image":"#);
+            json_escape_into(&img.path.to_string_lossy(), &mut out);
+            out.extend_from_slice(br#","image_size":"#);
+            out.extend_from_slice(img.size.to_string().as_bytes());
+        }
+        out.push(b'}');
+        out
+    }
+
+    pub fn append(&mut self, mut msg: StoredMessage) -> Result<u32> {
+        let size = (msg.wire.len() + msg.reasoning.as_ref().map(|r| r.len()).unwrap_or(0)) as u64;
+        if self.history_bytes + size > self.history_limit {
+            return Err(Error::Cap {
+                what: "session history",
+                limit: self.history_limit as usize,
+            });
+        }
+        self.history_bytes += size;
+        msg.seq = self.seq;
+        self.seq += 1;
+        let line = self.log_line(&msg);
+        self.log.write_all(&line)?;
+        self.log.write_all(b"\n")?;
+        self.messages.push(msg);
+        Ok(self.seq - 1)
+    }
+
+    /// Durability point: once per turn, not per message.
+    pub fn sync(&mut self) -> Result<()> {
+        self.log.sync_data()?;
+        Ok(())
+    }
+
+    /// Drop every stored reasoning field (start of a new user turn).
+    pub fn begin_user_turn(&mut self) {
+        for m in &mut self.messages {
+            if let Some(r) = m.reasoning.take() {
+                self.history_bytes = self.history_bytes.saturating_sub(r.len() as u64);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_history_limit(&mut self, limit: u64) {
+        self.history_limit = limit;
+    }
+
+    fn result_path(&self, id: u64) -> PathBuf {
+        self.dir.join("results").join(format!("{id}.txt"))
+    }
+
+    fn commit_result(&mut self, id: u64, size: u64) -> Result<u64> {
+        self.next_result = self.next_result.max(id + 1);
+        self.results_bytes += size;
+        self.evict()?;
+        Ok(id)
+    }
+
+    /// Stream `r` into the result store without buffering it whole.
+    pub fn store_reader<R: Read>(&mut self, r: &mut R) -> Result<(u64, u64)> {
+        let id = self.next_result;
+        let path = self.result_path(id);
+        let mut f = File::create(&path)?;
+        let mut buf = [0u8; 64 * 1024];
+        let mut size = 0u64;
+        loop {
+            let n = r.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            f.write_all(&buf[..n])?;
+            size += n as u64;
+        }
+        f.sync_data()?;
+        self.commit_result(id, size)?;
+        Ok((id, size))
+    }
+
+    #[cfg(test)]
+    pub fn store_bytes(&mut self, bytes: &[u8]) -> Result<u64> {
+        let (id, _) = self.store_reader(&mut &bytes[..])?;
+        Ok(id)
+    }
+
+    pub fn store_file(&mut self, path: &Path) -> Result<(u64, u64)> {
+        let mut f = File::open(path)?;
+        self.store_reader(&mut f)
+    }
+
+    #[cfg(test)]
+    pub fn load_result(&self, id: u64) -> Result<Vec<u8>> {
+        Ok(std::fs::read(self.result_path(id))?)
+    }
+
+    /// Head+tail of a stored result, reading only those bytes.
+    pub fn preview(&self, id: u64, head: usize, tail: usize) -> Result<String> {
+        let path = self.result_path(id);
+        let mut f = File::open(&path)?;
+        let len = f.metadata()?.len() as usize;
+        if len <= head + tail {
+            let mut all = Vec::new();
+            f.read_to_end(&mut all)?;
+            return Ok(String::from_utf8_lossy(&all).into_owned());
+        }
+        let mut h = vec![0u8; head];
+        f.read_exact(&mut h)?;
+        f.seek(SeekFrom::End(-(tail as i64)))?;
+        let mut t = vec![0u8; tail];
+        f.read_exact(&mut t)?;
+        Ok(format!(
+            "{}\n...\n{}",
+            String::from_utf8_lossy(&h),
+            String::from_utf8_lossy(&t)
+        ))
+    }
+
+    fn evict(&mut self) -> Result<()> {
+        loop {
+            if self.results_bytes <= self.results_budget {
+                return Ok(());
+            }
+            let mut files: Vec<(u64, u64)> = Vec::new();
+            for entry in std::fs::read_dir(self.dir.join("results"))? {
+                let entry = entry?;
+                if let Some(id) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|n| n.strip_suffix(".txt"))
+                    .and_then(|n| n.parse::<u64>().ok())
+                {
+                    files.push((id, entry.metadata()?.len()));
+                }
+            }
+            files.sort_unstable();
+            // ponytail: a single result larger than the budget is kept; upgrade by
+            // spilling oversized results in chunks or rejecting them at the tool.
+            let Some(&(id, size)) = files.iter().find(|(id, _)| *id + 1 < self.next_result) else {
+                return Ok(());
+            };
+            std::fs::remove_file(self.result_path(id))?;
+            self.results_bytes = self.results_bytes.saturating_sub(size);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("clarkode-session-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn msg(role: Role, wire: &[u8]) -> StoredMessage {
+        StoredMessage::simple(0, role, wire.to_vec().into_boxed_slice())
+    }
+
+    #[test]
+    fn append_and_replay_roundtrip() {
+        let dir = tmpdir("roundtrip");
+        {
+            let mut s = Session::open(&dir).unwrap();
+            s.append(msg(Role::User, br#""content":"hola""#)).unwrap();
+            s.append(StoredMessage {
+                seq: 0,
+                role: Role::Assistant,
+                wire: br#""content":"ok""#.to_vec().into_boxed_slice(),
+                reasoning: Some(br#""reasoning_content":"pienso""#.to_vec().into_boxed_slice()),
+                image: None,
+            })
+            .unwrap();
+            s.append(StoredMessage {
+                seq: 0,
+                role: Role::User,
+                wire: br#"{"type":"text","text":"mira"}"#.to_vec().into_boxed_slice(),
+                reasoning: None,
+                image: Some(ImageRef {
+                    path: "/tmp/x.png".into(),
+                    size: 1234,
+                    mime: "image/png".into(),
+                }),
+            })
+            .unwrap();
+            s.sync().unwrap();
+        }
+        let s = Session::open(&dir).unwrap();
+        assert_eq!(s.messages.len(), 3);
+        assert_eq!(
+            s.messages[1].reasoning.as_deref(),
+            Some(&br#""reasoning_content":"pienso""#[..])
+        );
+        let img = s.messages[2].image.as_ref().unwrap();
+        assert_eq!(img.path, PathBuf::from("/tmp/x.png"));
+        assert_eq!(img.size, 1234);
+        assert_eq!(&*img.mime, "image/png");
+        assert_eq!(s.seq, 4);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn torn_final_line_is_discarded() {
+        let dir = tmpdir("torn");
+        let mut s = Session::open(&dir).unwrap();
+        s.append(msg(Role::User, br#""content":"uno""#)).unwrap();
+        s.sync().unwrap();
+        drop(s);
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(dir.join("events.jsonl"))
+            .unwrap();
+        f.write_all(br#"{"seq":2,"kind":"msg","role":"user","wire":"#)
+            .unwrap();
+        drop(f);
+        let s = Session::open(&dir).unwrap();
+        assert_eq!(s.messages.len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn corruption_mid_file_errors_with_line() {
+        let dir = tmpdir("corrupt");
+        let mut s = Session::open(&dir).unwrap();
+        s.append(msg(Role::User, br#""content":"uno""#)).unwrap();
+        s.sync().unwrap();
+        drop(s);
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(dir.join("events.jsonl"))
+            .unwrap();
+        f.write_all(b"not json\n").unwrap();
+        f.write_all(br#"{"seq":3,"kind":"msg","role":"user","wire":"\"content\":\"tres\""}"#)
+            .unwrap();
+        f.write_all(b"\n").unwrap();
+        drop(f);
+        match Session::open(&dir) {
+            Err(Error::Session(m)) => assert!(m.contains("line 2"), "{m}"),
+            Err(e) => panic!("expected session error, got {e}"),
+            Ok(_) => panic!("expected session error, got Ok"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn only_one_writer_per_session() {
+        let dir = tmpdir("lock");
+        let first = Session::open(&dir).unwrap();
+        match Session::open(&dir) {
+            Err(Error::Session(m)) => assert!(m.contains("locked"), "{m}"),
+            Ok(_) => panic!("second writer must be rejected"),
+            Err(e) => panic!("unexpected error: {e}"),
+        }
+        drop(first);
+        assert!(Session::open(&dir).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn history_cap_rejects_growth() {
+        let dir = tmpdir("histcap");
+        let mut s = Session::open(&dir).unwrap();
+        s.set_history_limit(12);
+        s.append(msg(Role::User, b"12345")).unwrap();
+        s.append(StoredMessage {
+            seq: 0,
+            role: Role::Assistant,
+            wire: b"abc".to_vec().into_boxed_slice(),
+            reasoning: Some(b"de".to_vec().into_boxed_slice()),
+            image: None,
+        })
+        .unwrap();
+        match s.append(msg(Role::User, b"6789")) {
+            Err(Error::Cap {
+                what: "session history",
+                ..
+            }) => {}
+            other => panic!("expected history cap, got {other:?}"),
+        }
+        s.begin_user_turn();
+        s.append(msg(Role::User, b"6789")).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn result_store_fifo() {
+        let dir = tmpdir("fifo");
+        let mut s = Session::open_with_budget(&dir, 10).unwrap();
+        let a = s.store_bytes(b"aaaa").unwrap();
+        let b = s.store_bytes(b"bbbb").unwrap();
+        assert!(s.load_result(a).is_ok());
+        let c = s.store_bytes(b"cccc").unwrap();
+        assert!(s.load_result(a).is_err(), "oldest evicted");
+        assert!(s.load_result(b).is_ok());
+        assert!(s.load_result(c).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn preview_reads_head_and_tail() {
+        let dir = tmpdir("preview");
+        let mut s = Session::open(&dir).unwrap();
+        let data: Vec<u8> = (0..10_000).map(|i| b'a' + (i % 26) as u8).collect();
+        let id = s.store_bytes(&data).unwrap();
+        let p = s.preview(id, 100, 100).unwrap();
+        assert!(p.starts_with(&String::from_utf8_lossy(&data[..100]).to_string()));
+        assert!(p.ends_with(&String::from_utf8_lossy(&data[9900..]).to_string()));
+        assert!(p.contains("..."));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

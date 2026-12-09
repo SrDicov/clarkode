@@ -1,0 +1,331 @@
+//! Static tool dispatch: bash, read_file, write_file, edit_file.
+
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+
+use crate::core::{INLINE_LIMIT, Result, ToolOutput};
+use crate::session::Session;
+
+pub const TOOLS_JSON: &[u8] = br#"[
+{"type":"function","function":{"name":"bash","description":"Run a shell command.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_s":{"type":"integer"}},"required":["command"]}}},
+{"type":"function","function":{"name":"read_file","description":"Read a text file.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},
+{"type":"function","function":{"name":"write_file","description":"Write a text file, replacing it.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
+{"type":"function","function":{"name":"edit_file","description":"Replace exactly one occurrence of old with new.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}}}
+]"#;
+
+pub struct ToolRun {
+    pub ok: bool,
+    pub text: String,
+}
+
+impl ToolRun {
+    fn ok(text: impl Into<String>) -> Self {
+        ToolRun {
+            ok: true,
+            text: text.into(),
+        }
+    }
+
+    fn err(text: impl Into<String>) -> Self {
+        ToolRun {
+            ok: false,
+            text: text.into(),
+        }
+    }
+}
+
+fn render_stored(session: &Session, id: u64, size: u64) -> Result<String> {
+    let preview = session.preview(id, 2 * 1024, 2 * 1024)?;
+    let out = ToolOutput::Stored {
+        preview: preview.into_boxed_str(),
+    };
+    Ok(format!(
+        "[stored results/{id}.txt, {size} bytes]\n{}",
+        out.text()
+    ))
+}
+
+fn run_bash(session: &mut Session, args: &[u8]) -> Result<ToolRun> {
+    #[derive(Deserialize)]
+    struct Args {
+        command: String,
+        #[serde(default)]
+        timeout_s: Option<u64>,
+    }
+    let a: Args = match serde_json::from_slice(args) {
+        Ok(a) => a,
+        Err(e) => return Ok(ToolRun::err(format!("error: invalid bash arguments: {e}"))),
+    };
+    let log_path = session
+        .dir
+        .join("tmp")
+        .join(format!("bash-{}.log", std::process::id()));
+    let file = std::fs::File::create(&log_path)?;
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(&a.command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(file.try_clone()?))
+        .stderr(Stdio::from(file));
+    // SAFETY: setpgid(2) is async-signal-safe and runs between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    let timeout = Duration::from_secs(a.timeout_s.unwrap_or(120).min(600));
+    let deadline = Instant::now() + timeout;
+    let mut killed = false;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break Some(st);
+        }
+        if crate::transport::cancelled() || Instant::now() >= deadline {
+            killed = true;
+            // ponytail: SIGTERM then SIGKILL after 200 ms; upgrade if a child
+            // needs graceful cleanup beyond that.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGTERM) };
+            std::thread::sleep(Duration::from_millis(200));
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            break child.try_wait()?;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // try_wait can still return None right after SIGKILL: reap to avoid zombies.
+    let status = match status {
+        Some(s) => Some(s),
+        None => child.wait().ok(),
+    };
+    let mut head = format!(
+        "exit: {}\n",
+        status
+            .and_then(|s| s.code())
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "killed".into())
+    );
+    if killed {
+        head.push_str("killed: timeout or cancel\n");
+    }
+    head.push_str("----\n");
+    let size = std::fs::metadata(&log_path)?.len();
+    let text = if size <= INLINE_LIMIT as u64 {
+        let bytes = std::fs::read(&log_path)?;
+        format!("{head}{}", String::from_utf8_lossy(&bytes))
+    } else {
+        let (id, size) = session.store_file(&log_path)?;
+        format!("{head}{}", render_stored(session, id, size)?)
+    };
+    std::fs::remove_file(&log_path).ok();
+    Ok(ToolRun::ok(text))
+}
+
+fn read_file(session: &mut Session, args: &[u8]) -> Result<ToolRun> {
+    #[derive(Deserialize)]
+    struct Args {
+        path: String,
+    }
+    let a: Args = match serde_json::from_slice(args) {
+        Ok(a) => a,
+        Err(e) => {
+            return Ok(ToolRun::err(format!(
+                "error: invalid read_file arguments: {e}"
+            )));
+        }
+    };
+    let size = std::fs::metadata(&a.path)?.len();
+    if size <= INLINE_LIMIT as u64 {
+        let bytes = std::fs::read(&a.path)?;
+        let out = ToolOutput::Inline(
+            String::from_utf8_lossy(&bytes)
+                .into_owned()
+                .into_boxed_str(),
+        );
+        return Ok(ToolRun::ok(out.text()));
+    }
+    let (id, size) = session.store_file(Path::new(&a.path))?;
+    Ok(ToolRun::ok(render_stored(session, id, size)?))
+}
+
+fn write_file(_session: &mut Session, args: &[u8]) -> Result<ToolRun> {
+    #[derive(Deserialize)]
+    struct Args {
+        path: String,
+        content: String,
+    }
+    let a: Args = match serde_json::from_slice(args) {
+        Ok(a) => a,
+        Err(e) => {
+            return Ok(ToolRun::err(format!(
+                "error: invalid write_file arguments: {e}"
+            )));
+        }
+    };
+    std::fs::write(&a.path, a.content.as_bytes())?;
+    Ok(ToolRun::ok(format!(
+        "wrote {} bytes to {}",
+        a.content.len(),
+        a.path
+    )))
+}
+
+const MAX_EDIT: u64 = 8 << 20;
+
+fn edit_file(_session: &mut Session, args: &[u8]) -> Result<ToolRun> {
+    #[derive(Deserialize)]
+    struct Args {
+        path: String,
+        old: String,
+        new: String,
+    }
+    let a: Args = match serde_json::from_slice(args) {
+        Ok(a) => a,
+        Err(e) => {
+            return Ok(ToolRun::err(format!(
+                "error: invalid edit_file arguments: {e}"
+            )));
+        }
+    };
+    if a.old.is_empty() {
+        return Ok(ToolRun::err("error: old must not be empty"));
+    }
+    let size = std::fs::metadata(&a.path)?.len();
+    if size > MAX_EDIT {
+        return Ok(ToolRun::err(format!(
+            "error: {size} bytes is too large to edit safely"
+        )));
+    }
+    let bytes = std::fs::read(&a.path)?;
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(ToolRun::err(format!("error: {} is not UTF-8", a.path)));
+    };
+    let matches = text.matches(&a.old).count();
+    if matches != 1 {
+        return Ok(ToolRun::err(format!(
+            "error: old matches {matches} times, need exactly 1"
+        )));
+    }
+    let out = text.replacen(&a.old, &a.new, 1);
+    std::fs::write(&a.path, out.as_bytes())?;
+    Ok(ToolRun::ok(format!("edited {}", a.path)))
+}
+
+/// Dispatch one tool call. Tool failures are results, not process errors.
+pub fn dispatch(session: &mut Session, name: &str, args: &[u8]) -> ToolRun {
+    let result = match name {
+        "bash" => run_bash(session, args),
+        "read_file" => read_file(session, args),
+        "write_file" => write_file(session, args),
+        "edit_file" => edit_file(session, args),
+        other => return ToolRun::err(format!("error: unknown tool {other}")),
+    };
+    match result {
+        Ok(run) => run,
+        Err(e) => ToolRun::err(format!("error: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("clarkode-tools-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn tools_json_is_valid_schema() {
+        let v: serde_json::Value = serde_json::from_slice(TOOLS_JSON).unwrap();
+        let names: Vec<&str> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["bash", "read_file", "write_file", "edit_file"]);
+    }
+
+    #[test]
+    fn four_tools_roundtrip() {
+        let dir = tmpdir("four");
+        let mut s = Session::open(&dir).unwrap();
+
+        let bash = dispatch(&mut s, "bash", br#"{"command":"printf hola"}"#);
+        assert!(bash.ok, "{}", bash.text);
+        assert!(bash.text.contains("exit: 0"));
+        assert!(bash.text.ends_with("hola"));
+
+        let path = dir.join("f.txt");
+        let w = dispatch(
+            &mut s,
+            "write_file",
+            format!(r#"{{"path":"{}","content":"uno dos uno"}}"#, path.display()).as_bytes(),
+        );
+        assert!(w.ok, "{}", w.text);
+
+        let r = dispatch(
+            &mut s,
+            "read_file",
+            format!(r#"{{"path":"{}"}}"#, path.display()).as_bytes(),
+        );
+        assert!(r.ok);
+        assert_eq!(r.text, "uno dos uno");
+
+        let e = dispatch(
+            &mut s,
+            "edit_file",
+            format!(
+                r#"{{"path":"{}","old":"dos","new":"tres"}}"#,
+                path.display()
+            )
+            .as_bytes(),
+        );
+        assert!(e.ok, "{}", e.text);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "uno tres uno");
+
+        let e2 = dispatch(
+            &mut s,
+            "edit_file",
+            format!(r#"{{"path":"{}","old":"uno","new":"x"}}"#, path.display()).as_bytes(),
+        );
+        assert!(!e2.ok);
+        assert!(e2.text.contains("matches 2 times"));
+
+        let u = dispatch(&mut s, "nope", b"{}");
+        assert!(!u.ok);
+        assert!(u.text.contains("unknown tool"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn invalid_args_are_typed_errors() {
+        let dir = tmpdir("badargs");
+        let mut s = Session::open(&dir).unwrap();
+        let r = dispatch(&mut s, "bash", b"{not json");
+        assert!(!r.ok);
+        assert!(r.text.starts_with("error: invalid bash arguments"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn large_output_goes_to_store() {
+        let dir = tmpdir("large");
+        let mut s = Session::open(&dir).unwrap();
+        let r = dispatch(&mut s, "bash", br#"{"command":"yes a | head -c 20000"}"#);
+        assert!(r.ok, "{}", r.text);
+        assert!(r.text.contains("[stored results/"));
+        let stored = std::fs::read_dir(dir.join("results")).unwrap().count();
+        assert!(stored >= 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

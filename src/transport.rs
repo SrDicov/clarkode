@@ -1,0 +1,547 @@
+//! HTTP/1.1 over a byte stream, and TLS with poll(2) + a signal self-pipe.
+//!
+//! One thread, no async runtime. Cancellation is a pipe written by the SIGINT
+//! handler; every blocking wait polls the pipe alongside the socket.
+
+use std::io;
+#[cfg(feature = "tls")]
+use std::io::{BufRead, Read, Write};
+use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+#[cfg(feature = "tls")]
+use std::time::Duration;
+
+static SIGNAL_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+static SIGNAL_READ_FD: AtomicI32 = AtomicI32::new(-1);
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_sigint(_sig: libc::c_int) {
+    let fd = SIGNAL_WRITE_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let b = b"x";
+        // write(2) is async-signal-safe.
+        unsafe { libc::write(fd, b.as_ptr() as *const libc::c_void, 1) };
+    }
+}
+
+/// Install the SIGINT self-pipe. Process-wide; the fds live until exit.
+pub fn install() -> io::Result<()> {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    SIGNAL_READ_FD.store(fds[0], Ordering::SeqCst);
+    SIGNAL_WRITE_FD.store(fds[1], Ordering::SeqCst);
+    unsafe {
+        // No SA_RESTART: a blocking read must return EINTR so the UI can react.
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_sigint as *const () as libc::sighandler_t;
+        sa.sa_flags = 0;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+    Ok(())
+}
+
+/// Clear the cancellation flag before a new turn.
+pub fn reset_cancel() {
+    CANCELLED.store(false, Ordering::SeqCst);
+}
+
+pub fn cancelled() -> bool {
+    if CANCELLED.load(Ordering::Relaxed) {
+        return true;
+    }
+    let pipe = SIGNAL_READ_FD.load(Ordering::Relaxed);
+    if pipe >= 0 && drain_cancel(pipe) {
+        CANCELLED.store(true, Ordering::SeqCst);
+    }
+    CANCELLED.load(Ordering::Relaxed)
+}
+
+fn drain_cancel(pipe: RawFd) -> bool {
+    let mut b = [0u8; 32];
+    let n = unsafe { libc::read(pipe, b.as_mut_ptr() as *mut libc::c_void, b.len()) };
+    n > 0
+}
+
+/// Poll `fd` for `events`, waking also on SIGINT.
+#[cfg(feature = "tls")]
+pub fn wait_fd(fd: RawFd, events: i16, timeout: Duration) -> io::Result<()> {
+    let cancel_fd = SIGNAL_READ_FD.load(Ordering::Relaxed);
+    let mut fds = [
+        libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: cancel_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let nfds = if cancel_fd >= 0 { 2 } else { 1 };
+    loop {
+        let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), nfds, ms) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                if cancelled() {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                }
+                continue;
+            }
+            return Err(e);
+        }
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "i/o timeout"));
+        }
+        if nfds == 2 && fds[1].revents & libc::POLLIN != 0 {
+            drain_cancel(cancel_fd);
+            CANCELLED.store(true, Ordering::SeqCst);
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        if fds[0].revents != 0 {
+            return Ok(());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1
+
+#[cfg(feature = "tls")]
+pub struct Head {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub content_length: Option<u64>,
+    pub chunked: bool,
+    pub retry_after: Option<u64>,
+}
+
+#[cfg(feature = "tls")]
+pub fn write_head<W: Write>(
+    w: &mut W,
+    host: &str,
+    path: &str,
+    api_key: &str,
+    content_length: u64,
+) -> io::Result<()> {
+    write!(
+        w,
+        "POST {path} HTTP/1.1\r\n\
+         Host: {host}\r\n\
+         User-Agent: clarkode/0.1\r\n\
+         Authorization: Bearer {api_key}\r\n\
+         Accept: text/event-stream\r\n\
+         Accept-Encoding: identity\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {content_length}\r\n\
+         Connection: keep-alive\r\n\r\n"
+    )
+}
+
+#[cfg(feature = "tls")]
+fn read_line_capped<R: BufRead>(r: &mut R, out: &mut Vec<u8>, max: usize) -> io::Result<()> {
+    let n = r.read_until(b'\n', out)?;
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "connection closed while reading http head",
+        ));
+    }
+    if out.len() > max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "http line too long",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "tls")]
+pub fn read_head<R: BufRead>(r: &mut R) -> io::Result<Head> {
+    let mut line = Vec::new();
+    read_line_capped(r, &mut line, 8 * 1024)?;
+    let text = String::from_utf8_lossy(&line);
+    let mut parts = text.split_whitespace();
+    let _version = parts.next();
+    let status: u16 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad status line"))?;
+    let mut head = Head {
+        status,
+        content_type: None,
+        content_length: None,
+        chunked: false,
+        retry_after: None,
+    };
+    let mut total = line.len();
+    loop {
+        line.clear();
+        read_line_capped(r, &mut line, 8 * 1024)?;
+        total += line.len();
+        if total > 64 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "http head too large",
+            ));
+        }
+        if line == b"\r\n" || line == b"\n" {
+            break;
+        }
+        let text = String::from_utf8_lossy(&line);
+        let Some((name, value)) = text.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        match name.as_str() {
+            "content-type" => head.content_type = Some(value.to_string()),
+            "content-length" => head.content_length = value.parse().ok(),
+            "transfer-encoding" => head.chunked = value.to_ascii_lowercase().contains("chunked"),
+            "retry-after" => head.retry_after = value.parse().ok(),
+            _ => {}
+        }
+    }
+    Ok(head)
+}
+
+#[cfg(feature = "tls")]
+enum Mode {
+    Length,
+    Chunked,
+    Close,
+}
+
+#[cfg(feature = "tls")]
+pub struct Body<'a, R: BufRead> {
+    r: &'a mut R,
+    mode: Mode,
+    left: u64,
+    done: bool,
+}
+
+#[cfg(feature = "tls")]
+impl<'a, R: BufRead> Body<'a, R> {
+    pub fn new(r: &'a mut R, head: &Head) -> Self {
+        if head.chunked {
+            Body {
+                r,
+                mode: Mode::Chunked,
+                left: 0,
+                done: false,
+            }
+        } else if let Some(n) = head.content_length {
+            Body {
+                r,
+                mode: Mode::Length,
+                left: n,
+                done: false,
+            }
+        } else {
+            Body {
+                r,
+                mode: Mode::Close,
+                left: 0,
+                done: false,
+            }
+        }
+    }
+}
+
+#[cfg(feature = "tls")]
+impl<R: BufRead> Read for Body<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.done || buf.is_empty() {
+            return Ok(0);
+        }
+        match self.mode {
+            Mode::Close => self.r.read(buf),
+            Mode::Length => {
+                if self.left == 0 {
+                    self.done = true;
+                    return Ok(0);
+                }
+                let want = buf.len().min(self.left as usize);
+                let got = self.r.read(&mut buf[..want])?;
+                if got == 0 {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short body"));
+                }
+                self.left -= got as u64;
+                Ok(got)
+            }
+            Mode::Chunked => {
+                if self.left == 0 {
+                    let mut line = Vec::new();
+                    self.r.read_until(b'\n', &mut line)?;
+                    let text = String::from_utf8_lossy(&line);
+                    let size_text = text.trim().split(';').next().unwrap_or("");
+                    let size = usize::from_str_radix(size_text, 16).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "bad chunk size")
+                    })?;
+                    if size == 0 {
+                        loop {
+                            let mut t = Vec::new();
+                            self.r.read_until(b'\n', &mut t)?;
+                            if t == b"\r\n" || t == b"\n" || t.is_empty() {
+                                break;
+                            }
+                        }
+                        self.done = true;
+                        return Ok(0);
+                    }
+                    self.left = size as u64;
+                }
+                let want = buf.len().min(self.left as usize);
+                let got = self.r.read(&mut buf[..want])?;
+                if got == 0 {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short chunk"));
+                }
+                self.left -= got as u64;
+                if self.left == 0 {
+                    let mut crlf = [0u8; 2];
+                    self.r.read_exact(&mut crlf)?;
+                }
+                Ok(got)
+            }
+        }
+    }
+}
+
+/// Read at most `max` bytes of an error body; never grows past it.
+#[cfg(feature = "tls")]
+pub fn read_body_capped<R: Read>(r: &mut R, max: usize) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = r.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let room = max.saturating_sub(out.len());
+        out.extend_from_slice(&buf[..n.min(room)]);
+        if out.len() >= max {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// TLS
+
+#[cfg(feature = "tls")]
+pub use tls::TlsStream;
+
+#[cfg(feature = "tls")]
+mod tls {
+    use super::*;
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::os::fd::AsRawFd;
+
+    pub struct TlsStream {
+        sock: TcpStream,
+        conn: rustls::ClientConnection,
+        timeout: Duration,
+    }
+
+    impl TlsStream {
+        /// TCP connect (10 s), then the TLS handshake under `idle` timeouts.
+        pub fn connect(
+            host: &str,
+            port: u16,
+            connect_timeout: Duration,
+            idle: Duration,
+        ) -> io::Result<TlsStream> {
+            let addr = (host, port)
+                .to_socket_addrs()?
+                .next()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address"))?;
+            let sock = TcpStream::connect_timeout(&addr, connect_timeout)?;
+            sock.set_nonblocking(true)?;
+            sock.set_nodelay(true)?;
+
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let config = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let name = rustls::pki_types::ServerName::try_from(host.to_string())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let conn = rustls::ClientConnection::new(std::sync::Arc::new(config), name)
+                .map_err(io::Error::other)?;
+
+            let mut s = TlsStream {
+                sock,
+                conn,
+                timeout: idle,
+            };
+            s.handshake(connect_timeout)?;
+            Ok(s)
+        }
+
+        fn handshake(&mut self, timeout: Duration) -> io::Result<()> {
+            let saved = self.timeout;
+            self.timeout = timeout;
+            let result = self.handshake_inner();
+            self.timeout = saved;
+            result
+        }
+
+        fn handshake_inner(&mut self) -> io::Result<()> {
+            while self.conn.is_handshaking() {
+                while self.conn.wants_write() {
+                    match self.conn.write_tls(&mut self.sock) {
+                        Ok(0) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "tls handshake write",
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            wait_fd(self.sock.as_raw_fd(), libc::POLLOUT, self.timeout)?
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                if self.conn.wants_read() {
+                    match self.conn.read_tls(&mut self.sock) {
+                        Ok(0) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "tls handshake read",
+                            ));
+                        }
+                        Ok(_) => {
+                            self.conn.process_new_packets().map_err(io::Error::other)?;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            wait_fd(self.sock.as_raw_fd(), libc::POLLIN, self.timeout)?
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn flush_tls(&mut self) -> io::Result<()> {
+            while self.conn.wants_write() {
+                match self.conn.write_tls(&mut self.sock) {
+                    Ok(0) => {
+                        return Err(io::Error::new(io::ErrorKind::WriteZero, "tls write zero"));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        wait_fd(self.sock.as_raw_fd(), libc::POLLOUT, self.timeout)?
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Read for TlsStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            loop {
+                match self.conn.reader().read(buf) {
+                    Ok(n) => return Ok(n),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+                if self.conn.wants_read() {
+                    match self.conn.read_tls(&mut self.sock) {
+                        Ok(0) => return Ok(0),
+                        Ok(_) => {
+                            self.conn.process_new_packets().map_err(io::Error::other)?;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            wait_fd(self.sock.as_raw_fd(), libc::POLLIN, self.timeout)?
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "tls stalled"));
+                }
+            }
+        }
+    }
+
+    impl Write for TlsStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = self.conn.writer().write(buf)?;
+            self.flush_tls()?;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flush_tls()
+        }
+    }
+}
+
+#[cfg(all(test, feature = "tls"))]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn head(raw: &[u8]) -> Head {
+        let mut r = Cursor::new(raw.to_vec());
+        read_head(&mut r).unwrap()
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn parses_status_and_headers() {
+        let h =
+            head(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nRetry-After: 5\r\n\r\n");
+        assert_eq!(h.status, 200);
+        assert_eq!(h.content_type.as_deref(), Some("text/event-stream"));
+        assert_eq!(h.retry_after, Some(5));
+        assert!(!h.chunked);
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn parses_429_retry_after() {
+        let h = head(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Type: application/json\r\n\r\n");
+        assert_eq!(h.status, 429);
+        assert_eq!(h.retry_after, Some(7));
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn chunked_and_content_length_bodies() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nhola\r\n4\r\n que\r\n0\r\n\r\n";
+        let mut r = Cursor::new(raw.to_vec());
+        let h = read_head(&mut r).unwrap();
+        assert!(h.chunked);
+        let mut body = Body::new(&mut r, &h);
+        let mut out = String::new();
+        body.read_to_string(&mut out).unwrap();
+        assert_eq!(out, "hola que");
+
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+        let mut r = Cursor::new(raw.to_vec());
+        let h = read_head(&mut r).unwrap();
+        let mut body = Body::new(&mut r, &h);
+        let mut out = String::new();
+        body.read_to_string(&mut out).unwrap();
+        assert_eq!(out, "hello");
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn error_body_is_capped() {
+        let data = vec![b'x'; 100_000];
+        let got = read_body_capped(&mut Cursor::new(data), 64 * 1024).unwrap();
+        assert_eq!(got.len(), 64 * 1024);
+    }
+}

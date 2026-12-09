@@ -1,0 +1,933 @@
+//! Clarkode: a minimal DeepSeek agent harness. One thread, one wire shape,
+//! bounded buffers, no async runtime.
+
+// The local-only build uses a subset of these modules; the rest is the network
+// harness, compiled out by the `tls` feature. Keeping one source avoids a fork.
+#[cfg_attr(not(feature = "tls"), allow(dead_code))]
+mod core;
+#[cfg(feature = "tls")]
+mod deepseek;
+#[cfg_attr(not(feature = "tls"), allow(dead_code))]
+mod session;
+#[cfg_attr(not(feature = "tls"), allow(dead_code))]
+mod tools;
+mod transport;
+#[cfg(feature = "tls")]
+mod tui;
+
+#[cfg(feature = "tls")]
+use std::io::BufReader;
+use std::io::{BufRead, Write};
+#[cfg(feature = "tls")]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(feature = "tls")]
+use std::time::{Duration, Instant};
+
+use crate::core::{Error, Result};
+#[cfg(feature = "tls")]
+use crate::core::{Role, StoredMessage};
+#[cfg(feature = "tls")]
+use crate::deepseek::{Effort, MODEL_FLASH, MODEL_PRO};
+use crate::session::Session;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[cfg(feature = "tls")]
+const SYSTEM_PROMPT: &str = "You are Clarkode, a minimal coding agent in the user's terminal. \
+You have tools: bash, read_file, write_file, edit_file. Work in the current directory. \
+Inspect before editing; prefer small verifiable steps; verify with bash after changes. \
+Never invent file contents. If a tool fails, read the error and adapt. \
+Answer in the user's language, concise.";
+
+/// Frontend events produced by one user turn.
+#[cfg(feature = "tls")]
+pub enum AgentEvent<'a> {
+    Content(&'a str),
+    Status(&'a str),
+    ToolStart(&'a str),
+    ToolDone { ok: bool, preview: &'a str },
+    Usage(core::Usage),
+    TurnDone,
+}
+
+#[cfg(feature = "tls")]
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(feature = "tls")]
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(feature = "tls")]
+const TURN_DEADLINE: Duration = Duration::from_secs(600);
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("clarkode: {e}");
+        // POSIX: 130 = terminated by SIGINT.
+        std::process::exit(if matches!(e, Error::Cancelled) {
+            130
+        } else {
+            1
+        });
+    }
+}
+
+fn run() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--version" | "-V") => {
+            println!("clarkode {VERSION}");
+            Ok(())
+        }
+        Some("local") => local_mode(),
+        Some("tui") => tui_cmd(&args[1..]),
+        Some("ask") => ask_cmd(&args[1..]),
+        None => repl(),
+        Some(other) => Err(Error::Config(format!(
+            "unknown command {other}; use: clarkode [ask <prompt> | local | --version]"
+        ))),
+    }
+}
+
+fn session_dir() -> PathBuf {
+    std::env::var_os("CLARKODE_SESSION")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(".clarkode"))
+}
+
+// ---------------------------------------------------------------------------
+// local-only mode: tools over JSONL stdin/stdout, no network
+
+fn local_mode() -> Result<()> {
+    transport::install()?;
+    let mut session = Session::open(&session_dir())?;
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        // A Ctrl-C cancels one command, not the rest of the session.
+        transport::reset_cancel();
+        #[derive(serde::Deserialize)]
+        struct Req {
+            tool: String,
+            #[serde(default)]
+            args: serde_json::Value,
+        }
+        let reply = match serde_json::from_str::<Req>(&line) {
+            Ok(req) => {
+                let args = serde_json::to_vec(&req.args)?;
+                let run = tools::dispatch(&mut session, &req.tool, &args);
+                serde_json::json!({ "ok": run.ok, "output": run.text })
+            }
+            Err(e) => {
+                serde_json::json!({ "ok": false, "output": format!("error: invalid request: {e}") })
+            }
+        };
+        writeln!(out, "{reply}")?;
+        out.flush()?;
+    }
+    session.sync()?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+
+#[cfg(feature = "tls")]
+struct AskArgs {
+    prompt: String,
+    effort: Effort,
+    image: Option<PathBuf>,
+    model: String,
+}
+
+#[cfg(feature = "tls")]
+fn parse_model(s: &str) -> Result<String> {
+    let m = match s {
+        "flash" => MODEL_FLASH,
+        "pro" => MODEL_PRO,
+        other => other,
+    };
+    deepseek::validate_model(m)?;
+    Ok(m.to_string())
+}
+
+#[cfg(feature = "tls")]
+fn parse_ask(args: &[String]) -> Result<AskArgs> {
+    let mut effort = Effort::High;
+    let mut image = None;
+    let mut model = std::env::var("DEEPSEEK_MODEL").unwrap_or_else(|_| MODEL_FLASH.to_string());
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--effort" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| Error::Config("--effort needs a value".into()))?;
+                effort = Effort::parse(v).ok_or_else(|| {
+                    Error::Config(format!("bad effort {v}; use none|low|high|max"))
+                })?;
+            }
+            "--image" => {
+                i += 1;
+                image =
+                    Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                        Error::Config("--image needs a path".into())
+                    })?));
+            }
+            "--model" => {
+                i += 1;
+                model = parse_model(
+                    args.get(i)
+                        .ok_or_else(|| Error::Config("--model needs a value".into()))?,
+                )?;
+            }
+            s if s.starts_with("--") => {
+                return Err(Error::Config(format!("unknown option {s}")));
+            }
+            s => words.push(s.to_string()),
+        }
+        i += 1;
+    }
+    if words.is_empty() {
+        return Err(Error::Config("ask needs a prompt".into()));
+    }
+    Ok(AskArgs {
+        prompt: words.join(" "),
+        effort,
+        image,
+        model,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Agent (network)
+
+#[cfg(feature = "tls")]
+struct BaseUrl {
+    host: String,
+    port: u16,
+    path: String,
+}
+
+#[cfg(feature = "tls")]
+fn parse_base_url(s: &str) -> Result<BaseUrl> {
+    let rest = s
+        .strip_prefix("https://")
+        .ok_or_else(|| Error::Config(format!("unsupported base URL {s}: only https:// works")))?;
+    let (hostport, prefix) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) => (
+            h,
+            p.parse::<u16>()
+                .map_err(|_| Error::Config(format!("bad port in {s}")))?,
+        ),
+        None => (hostport, 443u16),
+    };
+    if host.is_empty() {
+        return Err(Error::Config(format!("bad base URL {s}")));
+    }
+    Ok(BaseUrl {
+        host: host.to_string(),
+        port,
+        path: format!("{}{}", prefix.trim_end_matches('/'), deepseek::CHAT_PATH),
+    })
+}
+
+#[cfg(feature = "tls")]
+fn user_message(prompt: &str, image: Option<&Path>, model: &str) -> Result<StoredMessage> {
+    if let Some(p) = image {
+        if !deepseek::supports_vision(model) {
+            return Err(Error::Config(format!(
+                "model {model} does not support images; use {MODEL_FLASH}"
+            )));
+        }
+        let size = std::fs::metadata(p)?.len();
+        let mut wire = Vec::new();
+        wire.extend_from_slice(br#"{"type":"text","text":"#);
+        core::json_escape_into(prompt, &mut wire);
+        wire.push(b'}');
+        return Ok(StoredMessage {
+            seq: 0,
+            role: Role::User,
+            wire: wire.into_boxed_slice(),
+            reasoning: None,
+            image: Some(core::ImageRef {
+                path: p.to_path_buf(),
+                size,
+                mime: session::mime_for(p),
+            }),
+        });
+    }
+    let mut wire = Vec::new();
+    wire.extend_from_slice(br#""content":"#);
+    core::json_escape_into(prompt, &mut wire);
+    Ok(StoredMessage::simple(
+        0,
+        Role::User,
+        wire.into_boxed_slice(),
+    ))
+}
+
+#[cfg(feature = "tls")]
+fn tool_result_wire(id: &str, content: &str) -> Box<[u8]> {
+    let mut out = Vec::new();
+    out.extend_from_slice(br#""tool_call_id":"#);
+    core::json_escape_into(id, &mut out);
+    out.extend_from_slice(br#","content":"#);
+    core::json_escape_into(content, &mut out);
+    out.into_boxed_slice()
+}
+
+#[cfg(feature = "tls")]
+enum Sent {
+    Done(core::AssistantWire, Vec<core::ToolCall>, core::Usage),
+    Retry {
+        status: Option<u16>,
+        after: Option<u64>,
+        msg: String,
+    },
+}
+
+#[cfg(feature = "tls")]
+struct Agent {
+    session: Session,
+    system_json: Box<[u8]>,
+    model: String,
+    effort: Effort,
+    base: BaseUrl,
+    api_key: String,
+}
+
+#[cfg(feature = "tls")]
+impl Agent {
+    fn new(model: String, effort: Effort) -> Result<Agent> {
+        deepseek::validate_model(&model)?;
+        let api_key = std::env::var("DEEPSEEK_API_KEY")
+            .map_err(|_| Error::Config("DEEPSEEK_API_KEY is not set".into()))?;
+        let base = parse_base_url(
+            &std::env::var("DEEPSEEK_BASE_URL")
+                .unwrap_or_else(|_| deepseek::DEFAULT_BASE_URL.into()),
+        )?;
+        let session = Session::open(&session_dir())?;
+        let mut sys = Vec::new();
+        sys.extend_from_slice(br#"{"role":"system","content":"#);
+        core::json_escape_into(SYSTEM_PROMPT, &mut sys);
+        sys.push(b'}');
+        Ok(Agent {
+            session,
+            system_json: sys.into_boxed_slice(),
+            model,
+            effort,
+            base,
+            api_key,
+        })
+    }
+
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn effort(&self) -> Effort {
+        self.effort
+    }
+
+    fn user_turn(
+        &mut self,
+        prompt: &str,
+        image: Option<&Path>,
+        sink: &mut dyn FnMut(AgentEvent<'_>),
+    ) -> Result<()> {
+        transport::reset_cancel();
+        self.session.begin_user_turn();
+        let msg = user_message(prompt, image, &self.model)?;
+        self.session.append(msg)?;
+        loop {
+            let (wire, calls, usage) = self.request(sink)?;
+            sink(AgentEvent::Usage(usage));
+            self.session.append(StoredMessage {
+                seq: 0,
+                role: Role::Assistant,
+                wire: wire.body_json,
+                reasoning: wire.reasoning_json,
+                image: None,
+            })?;
+            if calls.is_empty() {
+                self.session.sync()?;
+                sink(AgentEvent::TurnDone);
+                return Ok(());
+            }
+            let mut was_cancelled = false;
+            for call in calls {
+                let run = if was_cancelled || transport::cancelled() {
+                    was_cancelled = true;
+                    // Every tool_call needs a result or the next request is
+                    // rejected: fill it instead of leaving a dangling call.
+                    tools::ToolRun {
+                        ok: false,
+                        text: "error: cancelled by user".into(),
+                    }
+                } else {
+                    sink(AgentEvent::ToolStart(&call.name));
+                    let run = tools::dispatch(&mut self.session, &call.name, &call.arguments);
+                    sink(AgentEvent::ToolDone {
+                        ok: run.ok,
+                        preview: run.text.lines().next().unwrap_or(""),
+                    });
+                    if transport::cancelled() {
+                        was_cancelled = true;
+                    }
+                    run
+                };
+                let wire = tool_result_wire(&call.id, &run.text);
+                self.session
+                    .append(StoredMessage::simple(0, Role::Tool, wire))?;
+            }
+            if was_cancelled {
+                return Err(Error::Cancelled);
+            }
+        }
+    }
+
+    fn request(
+        &mut self,
+        sink: &mut dyn FnMut(AgentEvent<'_>),
+    ) -> Result<(core::AssistantWire, Vec<core::ToolCall>, core::Usage)> {
+        let mut attempt = 0u8;
+        loop {
+            let len = deepseek::request_len(
+                &self.system_json,
+                &self.session.messages,
+                tools::TOOLS_JSON,
+                &self.model,
+                self.effort,
+            );
+            match self.send_once(len, sink)? {
+                Sent::Done(w, c, u) => return Ok((w, c, u)),
+                Sent::Retry { status, after, msg } => {
+                    match core::retry_decision(status, after, true, attempt) {
+                        core::Retry::After(d) => {
+                            sink(AgentEvent::Status(&format!("{msg}; retry in {d:?}")));
+                            let until = Instant::now() + d;
+                            while Instant::now() < until {
+                                if transport::cancelled() {
+                                    return Err(Error::Cancelled);
+                                }
+                                std::thread::sleep(
+                                    Duration::from_millis(100)
+                                        .min(until.saturating_duration_since(Instant::now())),
+                                );
+                            }
+                            attempt += 1;
+                        }
+                        core::Retry::Never => {
+                            return Err(Error::Api(format!(
+                                "giving up after {attempt} retries: {msg}"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn send_once(
+        &mut self,
+        content_length: u64,
+        sink: &mut dyn FnMut(AgentEvent<'_>),
+    ) -> Result<Sent> {
+        let stream = match transport::TlsStream::connect(
+            &self.base.host,
+            self.base.port,
+            CONNECT_TIMEOUT,
+            IDLE_TIMEOUT,
+        ) {
+            Ok(s) => s,
+            Err(e) => return retry_or_fatal(e),
+        };
+        exchange(
+            stream,
+            &self.base,
+            &self.api_key,
+            &self.system_json,
+            &self.session.messages,
+            &self.model,
+            self.effort,
+            content_length,
+            &mut |text| sink(AgentEvent::Content(text)),
+        )
+    }
+}
+
+#[cfg(feature = "tls")]
+#[allow(clippy::too_many_arguments)]
+fn exchange<S: std::io::Read + std::io::Write>(
+    stream: S,
+    base: &BaseUrl,
+    api_key: &str,
+    system_json: &[u8],
+    messages: &[StoredMessage],
+    model: &str,
+    effort: Effort,
+    content_length: u64,
+    on_content: &mut dyn FnMut(&str),
+) -> Result<Sent> {
+    let mut stream = std::io::BufWriter::with_capacity(8192, stream);
+    if let Err(e) =
+        transport::write_head(&mut stream, &base.host, &base.path, api_key, content_length)
+    {
+        return retry_or_fatal(e);
+    }
+    deepseek::write_request(
+        &mut stream,
+        system_json,
+        messages,
+        tools::TOOLS_JSON,
+        model,
+        effort,
+    )?;
+    if let Err(e) = stream.flush() {
+        return retry_or_fatal(e);
+    }
+    let stream = match stream.into_inner() {
+        Ok(s) => s,
+        Err(e) => return Err(Error::Io(e.into_error())),
+    };
+    let mut reader = BufReader::new(stream);
+    let head = match transport::read_head(&mut reader) {
+        Ok(h) => h,
+        Err(e) => return retry_or_fatal(e),
+    };
+    if head.status != 200 {
+        let mut body = transport::Body::new(&mut reader, &head);
+        let text = transport::read_body_capped(&mut body, 64 * 1024)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        if matches!(head.status, 408 | 429) || (500..=599).contains(&head.status) {
+            return Ok(Sent::Retry {
+                status: Some(head.status),
+                after: head.retry_after,
+                msg: format!("http {}: {}", head.status, text),
+            });
+        }
+        return Err(Error::Http {
+            status: head.status,
+            body: text,
+        });
+    }
+    let is_sse = head
+        .content_type
+        .as_deref()
+        .map(|t| {
+            t.trim()
+                .to_ascii_lowercase()
+                .starts_with("text/event-stream")
+        })
+        .unwrap_or(false);
+    if !is_sse {
+        let mut body = transport::Body::new(&mut reader, &head);
+        let text = transport::read_body_capped(&mut body, 64 * 1024)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        return Err(Error::Protocol(format!(
+            "unexpected content-type {:?}: {text}",
+            head.content_type
+        )));
+    }
+    let mut body = transport::Body::new(&mut reader, &head);
+    let mut sse = deepseek::SseReader::new(&mut body);
+    let mut acc = deepseek::TurnAccumulator::default();
+    let mut printed = 0usize;
+    let start = Instant::now();
+    while let Some(ev) = sse.next_event()? {
+        if acc.done {
+            break;
+        }
+        acc.on_event(ev.data)?;
+        if acc.content.len() > printed {
+            let text = std::str::from_utf8(&acc.content[printed..])
+                .map_err(|_| Error::Protocol("content is not UTF-8".into()))?;
+            on_content(text);
+            printed = acc.content.len();
+        }
+        if start.elapsed() > TURN_DEADLINE {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "turn deadline exceeded",
+            )));
+        }
+    }
+    let (wire, calls, usage) = acc.finish()?;
+    Ok(Sent::Done(wire, calls, usage))
+}
+
+#[cfg(feature = "tls")]
+fn retry_or_fatal(e: std::io::Error) -> Result<Sent> {
+    if transport::cancelled() {
+        return Err(Error::Cancelled);
+    }
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        ConnectionRefused | ConnectionReset | BrokenPipe | TimedOut | UnexpectedEof
+        | WouldBlock => Ok(Sent::Retry {
+            status: None,
+            after: None,
+            msg: format!("connection: {e}"),
+        }),
+        _ => Err(Error::Io(e)),
+    }
+}
+
+#[cfg(feature = "tls")]
+fn cli_sink() -> impl FnMut(AgentEvent<'_>) {
+    |ev| match ev {
+        AgentEvent::Content(s) => {
+            print!("{s}");
+            let _ = std::io::stdout().flush();
+        }
+        AgentEvent::Status(s) => eprintln!("clarkode: {s}"),
+        AgentEvent::ToolStart(n) => eprintln!("[tool] {n}"),
+        AgentEvent::ToolDone { ok, preview } => {
+            eprintln!("[{}] {preview}", if ok { "ok" } else { "error" })
+        }
+        AgentEvent::Usage(u) => eprintln!(
+            "[usage] prompt={} completion={} reasoning={} cache_hit={} cache_miss={}",
+            u.prompt_tokens, u.completion_tokens, u.reasoning_tokens, u.cache_hit, u.cache_miss
+        ),
+        AgentEvent::TurnDone => println!(),
+    }
+}
+
+#[cfg(feature = "tls")]
+fn tui_cmd(args: &[String]) -> Result<()> {
+    let mut model = std::env::var("DEEPSEEK_MODEL").unwrap_or_else(|_| MODEL_FLASH.to_string());
+    let mut effort = Effort::High;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" => {
+                i += 1;
+                model = parse_model(
+                    args.get(i)
+                        .ok_or_else(|| Error::Config("--model needs a value".into()))?,
+                )?;
+            }
+            "--effort" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| Error::Config("--effort needs a value".into()))?;
+                effort = Effort::parse(v).ok_or_else(|| {
+                    Error::Config(format!("bad effort {v}; use none|low|high|max"))
+                })?;
+            }
+            other => return Err(Error::Config(format!("unknown tui option {other}"))),
+        }
+        i += 1;
+    }
+    transport::install()?;
+    let mut agent = Agent::new(model, effort)?;
+    tui::run(&mut agent)
+}
+
+#[cfg(feature = "tls")]
+fn ask_cmd(args: &[String]) -> Result<()> {
+    let a = parse_ask(args)?;
+    transport::install()?;
+    let mut agent = Agent::new(a.model, a.effort)?;
+    let mut sink = cli_sink();
+    agent.user_turn(&a.prompt, a.image.as_deref(), &mut sink)
+}
+
+#[cfg(feature = "tls")]
+fn repl() -> Result<()> {
+    transport::install()?;
+    let model = std::env::var("DEEPSEEK_MODEL").unwrap_or_else(|_| MODEL_FLASH.to_string());
+    let mut agent = Agent::new(model, Effort::High)?;
+    let mut sink = cli_sink();
+    let stdin = std::io::stdin();
+    let mut line = String::new();
+    loop {
+        eprint!("> ");
+        line.clear();
+        if stdin.read_line(&mut line)? == 0 {
+            break;
+        }
+        let text = line.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if text == "/exit" || text == "/quit" {
+            break;
+        }
+        agent.user_turn(text, None, &mut sink)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "tls"))]
+fn tui_cmd(_args: &[String]) -> Result<()> {
+    Err(Error::Config(
+        "this build is local-only (no tls); use: clarkode local".into(),
+    ))
+}
+
+#[cfg(not(feature = "tls"))]
+fn ask_cmd(_args: &[String]) -> Result<()> {
+    Err(Error::Config(
+        "this build is local-only (no tls); use: clarkode local".into(),
+    ))
+}
+
+#[cfg(not(feature = "tls"))]
+fn repl() -> Result<()> {
+    Err(Error::Config(
+        "this build is local-only (no tls); use: clarkode local".into(),
+    ))
+}
+
+#[cfg(all(test, feature = "tls"))]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn base_url_parsing() {
+        let b = parse_base_url("https://api.deepseek.com").unwrap();
+        assert_eq!(b.host, "api.deepseek.com");
+        assert_eq!(b.port, 443);
+        assert_eq!(b.path, "/v1/chat/completions");
+        let b = parse_base_url("https://example.com:8443/prefix/").unwrap();
+        assert_eq!(b.host, "example.com");
+        assert_eq!(b.port, 8443);
+        assert_eq!(b.path, "/prefix/v1/chat/completions");
+        assert!(parse_base_url("http://example.com").is_err());
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn image_messages_are_model_gated() {
+        let img = std::env::temp_dir().join(format!("clarkode-img-{}.png", std::process::id()));
+        std::fs::write(&img, b"png").unwrap();
+        let m = user_message("mira", Some(&img), MODEL_FLASH).unwrap();
+        assert_eq!(m.image.as_ref().unwrap().mime.as_ref(), "image/png");
+        assert!(matches!(
+            user_message("mira", Some(&img), MODEL_PRO),
+            Err(Error::Config(_))
+        ));
+        std::fs::remove_file(&img).ok();
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn model_aliases_and_legacy_rejection() {
+        assert_eq!(parse_model("flash").unwrap(), MODEL_FLASH);
+        assert_eq!(parse_model("pro").unwrap(), MODEL_PRO);
+        assert!(parse_model("deepseek-chat").is_err());
+        assert!(parse_model("deepseek-reasoner").is_err());
+    }
+
+    #[cfg(feature = "tls")]
+    /// Full multi-step exchange over TCP: reasoning + tool call -> resend with an
+    /// identical message prefix -> final answer -> drop reasoning on the next
+    /// user turn.
+    #[test]
+    fn e2e_tcp_loopback_multi_step() {
+        use std::io::Read as _;
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc;
+
+        fn read_request(sock: &mut TcpStream) -> Vec<u8> {
+            let mut s = sock.try_clone().unwrap();
+            let mut r = BufReader::new(&mut s);
+            let mut len = 0usize;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                r.read_line(&mut line).unwrap();
+                if line == "\r\n" || line == "\n" || line.is_empty() {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; len];
+            r.read_exact(&mut body).unwrap();
+            body
+        }
+
+        fn respond(sock: &mut TcpStream, sse: &str) {
+            write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{sse}",
+                sse.len()
+            )
+            .unwrap();
+            sock.flush().unwrap();
+        }
+
+        fn serve_once(
+            listener: Arc<TcpListener>,
+            sse: &'static str,
+        ) -> std::thread::JoinHandle<Vec<u8>> {
+            std::thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                let req = read_request(&mut sock);
+                respond(&mut sock, sse);
+                req
+            })
+        }
+
+        fn messages_part(body: &[u8]) -> &[u8] {
+            let marker = b"\"messages\":[";
+            let start = body
+                .windows(marker.len())
+                .position(|w| w == marker)
+                .unwrap()
+                + marker.len();
+            let end_marker = b"],\"tools\":";
+            let end = body[start..]
+                .windows(end_marker.len())
+                .position(|w| w == end_marker)
+                .unwrap()
+                + start;
+            &body[start..end]
+        }
+
+        fn turn(
+            addr: std::net::SocketAddr,
+            session: &Session,
+            system: &[u8],
+        ) -> (core::AssistantWire, Vec<core::ToolCall>) {
+            let sock = TcpStream::connect(addr).unwrap();
+            let base = BaseUrl {
+                host: "127.0.0.1".into(),
+                port: addr.port(),
+                path: deepseek::CHAT_PATH.into(),
+            };
+            let len = deepseek::request_len(
+                system,
+                &session.messages,
+                tools::TOOLS_JSON,
+                MODEL_FLASH,
+                Effort::High,
+            );
+            match super::exchange(
+                sock,
+                &base,
+                "test-key",
+                system,
+                &session.messages,
+                MODEL_FLASH,
+                Effort::High,
+                len,
+                &mut |_s: &str| {},
+            )
+            .unwrap()
+            {
+                Sent::Done(wire, calls, _) => (wire, calls),
+                Sent::Retry { msg, .. } => panic!("unexpected retry: {msg}"),
+            }
+        }
+
+        const SSE_TOOL: &str = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"pienso \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"printf hi\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        const SSE_FINAL: &str = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"final\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+
+        let dir = std::env::temp_dir().join(format!("clarkode-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").unwrap());
+        let addr = listener.local_addr().unwrap();
+        let system = br#"{"role":"system","content":"test"}"#;
+        let mut session = Session::open(&dir).unwrap();
+        session
+            .append(StoredMessage::simple(
+                0,
+                Role::User,
+                br#""content":"hola""#.to_vec().into_boxed_slice(),
+            ))
+            .unwrap();
+
+        // Step 1: tool call with reasoning.
+        let h = serve_once(listener.clone(), SSE_TOOL);
+        let (wire, calls) = turn(addr, &session, system);
+        let req1 = h.join().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(wire.reasoning_json.is_some());
+        session
+            .append(StoredMessage {
+                seq: 0,
+                role: Role::Assistant,
+                wire: wire.body_json,
+                reasoning: wire.reasoning_json,
+                image: None,
+            })
+            .unwrap();
+        let run = tools::dispatch(&mut session, &calls[0].name, &calls[0].arguments);
+        assert!(run.ok, "{}", run.text);
+        session
+            .append(StoredMessage::simple(
+                0,
+                Role::Tool,
+                tool_result_wire(&calls[0].id, &run.text),
+            ))
+            .unwrap();
+
+        // Step 2: same prefix, reasoning still resent, final answer.
+        let h = serve_once(listener.clone(), SSE_FINAL);
+        let (wire2, calls2) = turn(addr, &session, system);
+        let req2 = h.join().unwrap();
+        assert!(calls2.is_empty());
+        assert!(
+            messages_part(&req2).starts_with(messages_part(&req1)),
+            "prefix must be byte-identical"
+        );
+        assert!(
+            String::from_utf8_lossy(&req2).contains("\"reasoning_content\":\"pienso \""),
+            "reasoning is resent inside the tool sub-turn"
+        );
+        session
+            .append(StoredMessage {
+                seq: 0,
+                role: Role::Assistant,
+                wire: wire2.body_json,
+                reasoning: wire2.reasoning_json,
+                image: None,
+            })
+            .unwrap();
+
+        // Step 3: a new user turn drops the stored reasoning.
+        session.begin_user_turn();
+        session
+            .append(StoredMessage::simple(
+                0,
+                Role::User,
+                br#""content":"sigue""#.to_vec().into_boxed_slice(),
+            ))
+            .unwrap();
+        let h = serve_once(listener.clone(), SSE_FINAL);
+        let _ = turn(addr, &session, system);
+        let req3 = h.join().unwrap();
+        assert!(
+            !String::from_utf8_lossy(&req3).contains("reasoning_content"),
+            "reasoning must be dropped at the next user turn"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

@@ -1,0 +1,24 @@
+[package]
+name = "clarkode"
+version = "0.1.0"
+edition = "2024"
+description = "Minimal DeepSeek agent harness: one tool loop, bounded memory, no runtime"
+license = "MIT"
+
+[dependencies]
+libc = "0.2.191"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+webpki-roots = { version = "1.0.12", optional = true }
+
+[features]
+default = ["tls"]
+tls = ["dep:rustls", "dep:webpki-roots"]
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
