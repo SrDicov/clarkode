@@ -16,7 +16,7 @@ mod input;
 pub mod markdown;
 mod theme;
 
-use input::{Key, parse_key};
+use input::{Key, Mouse, MouseButton, parse_key};
 use theme::{Style, ansi};
 
 const MAX_DISPLAY_LINES: usize = 4000;
@@ -88,6 +88,46 @@ fn rss_kb() -> u64 {
         .unwrap_or(0)
 }
 
+/// One transcript block: lines that fold as a unit and can be clicked.
+#[derive(Debug)]
+struct Block {
+    lines: Vec<markdown::StyledLine>,
+    /// Lines always visible when collapsed (0 = not collapsible).
+    head: usize,
+    collapsed: bool,
+    /// Text the [copy] badge sends via OSC 52.
+    copy: Option<String>,
+}
+
+impl Block {
+    fn plain(line: markdown::StyledLine) -> Block {
+        Block {
+            lines: vec![line],
+            head: 0,
+            collapsed: false,
+            copy: None,
+        }
+    }
+
+    /// Lines of `lines` shown right now (an ellipsis row follows if fewer).
+    fn shown(&self, details: bool) -> usize {
+        if self.head == 0 || details || !self.collapsed {
+            self.lines.len()
+        } else {
+            self.head.min(self.lines.len())
+        }
+    }
+}
+
+/// One row of the viewport, with where it came from so mouse clicks can map
+/// screen coordinates back to a block.
+#[derive(Clone, Debug, PartialEq)]
+struct WindowRow {
+    line: markdown::StyledLine,
+    /// (block index, line index) when the row comes from the transcript.
+    origin: Option<(usize, usize)>,
+}
+
 fn take_resized() -> bool {
     RESIZED.swap(false, std::sync::atomic::Ordering::SeqCst)
 }
@@ -129,6 +169,40 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
     out
 }
 
+/// Split raw assistant text into plain segments and fenced code segments.
+/// `None` code = plain Markdown text.
+fn split_fences(text: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    let mut plain = String::new();
+    let mut fence: Option<(String, String)> = None;
+    for line in text.split_inclusive('\n') {
+        let t = line.trim_start();
+        if let Some(lang) = t.strip_prefix("```") {
+            match fence.take() {
+                None => {
+                    if !plain.is_empty() {
+                        out.push((std::mem::take(&mut plain), None));
+                    }
+                    fence = Some((lang.trim().to_string(), String::new()));
+                }
+                Some((lang, body)) => out.push((lang, Some(body))),
+            }
+        } else if let Some((_, body)) = fence.as_mut() {
+            body.push_str(line);
+        } else {
+            plain.push_str(line);
+        }
+    }
+    // Unterminated fence: streaming may still be inside it.
+    if let Some((lang, body)) = fence {
+        plain.push_str(&format!("```{lang}\n{body}"));
+    }
+    if !plain.is_empty() {
+        out.push((plain, None));
+    }
+    out
+}
+
 /// Hard-wrap one styled line at `width`, keeping each span's style.
 fn wrap_styled(line: &markdown::StyledLine, width: usize) -> Vec<markdown::StyledLine> {
     let width = width.max(1);
@@ -165,6 +239,17 @@ fn wrap_styled(line: &markdown::StyledLine, width: usize) -> Vec<markdown::Style
     out
 }
 
+/// Send text to the terminal clipboard via OSC 52. Terminals that ignore it
+/// leave the user with Shift+drag, which the status line says.
+fn copy_osc52(text: &str) {
+    let mut b64 = Vec::new();
+    crate::deepseek::base64_encode_into(text.as_bytes(), &mut b64);
+    let seq = format!("\x1b]52;c;{}\x07", String::from_utf8_lossy(&b64));
+    let mut out = std::io::stdout();
+    let _ = out.write_all(seq.as_bytes());
+    let _ = out.flush();
+}
+
 /// Display columns of a plain string.
 fn display_cols(s: &str) -> usize {
     markdown::display_width(s)
@@ -194,7 +279,9 @@ pub enum Action {
 
 pub struct Tui {
     header: String,
-    display: std::collections::VecDeque<markdown::StyledLine>,
+    display: std::collections::VecDeque<Block>,
+    lines_total: usize,
+    details: bool,
     cols: usize,
     stream: String,
     input: Vec<char>,
@@ -216,6 +303,8 @@ impl Tui {
         Tui {
             header,
             display: std::collections::VecDeque::new(),
+            lines_total: 0,
+            details: false,
             cols: 80,
             stream: String::new(),
             input: Vec::new(),
@@ -234,9 +323,17 @@ impl Tui {
     }
 
     fn trim_display(&mut self) {
-        while self.display.len() > MAX_DISPLAY_LINES {
-            self.display.pop_front();
+        while self.lines_total > MAX_DISPLAY_LINES {
+            let over = self.display.pop_front().map(|b| b.lines.len()).unwrap_or(0);
+            self.lines_total -= over;
         }
+    }
+
+    fn push_block(&mut self, block: Block) {
+        self.lines_total += block.lines.len();
+        self.display.push_back(block);
+        self.trim_display();
+        self.scroll = 0;
     }
 
     fn push_line(&mut self, s: impl Into<String>) {
@@ -246,15 +343,13 @@ impl Tui {
     fn push_line_styled(&mut self, style: Style, s: impl Into<String>) {
         let s = s.into();
         for line in s.split('\n') {
-            self.display.push_back(markdown::StyledLine {
+            self.push_block(Block::plain(markdown::StyledLine {
                 spans: vec![markdown::Span {
                     style,
                     text: line.to_string(),
                 }],
-            });
+            }));
         }
-        self.trim_display();
-        self.scroll = 0;
     }
 
     fn push_error(&mut self, s: impl Into<String>) {
@@ -290,13 +385,35 @@ impl Tui {
     }
 
     pub fn commit_stream(&mut self) {
-        if !self.stream.is_empty() {
-            let s = std::mem::take(&mut self.stream);
-            for line in markdown::render(&s, self.cols) {
-                self.display.push_back(line);
+        if self.stream.is_empty() {
+            return;
+        }
+        let s = std::mem::take(&mut self.stream);
+        for (lang, code) in split_fences(&s) {
+            match code {
+                None => {
+                    for line in markdown::render(&lang, self.cols) {
+                        self.push_block(Block::plain(line));
+                    }
+                }
+                Some(code) => {
+                    let md = format!("```{lang}\n{code}```");
+                    let mut lines = markdown::render(&md, self.cols);
+                    if let Some(first) = lines.first_mut() {
+                        first.spans.push(markdown::Span {
+                            style: Style::Dim,
+                            text: " [copy]".into(),
+                        });
+                    }
+                    let block = Block {
+                        lines,
+                        head: 1,
+                        collapsed: false,
+                        copy: Some(code),
+                    };
+                    self.push_block(block);
+                }
             }
-            self.trim_display();
-            self.scroll = 0;
         }
     }
 
@@ -311,14 +428,33 @@ impl Tui {
             AgentEvent::ToolStart(name) => {
                 self.commit_stream();
                 self.status = format!("tool: {name}...");
-                self.push_line_styled(Style::Tool, format!("⚙ {name}"));
+                self.push_block(Block {
+                    lines: vec![markdown::StyledLine {
+                        spans: vec![markdown::Span {
+                            style: Style::Tool,
+                            text: format!("⚙ {name}"),
+                        }],
+                    }],
+                    head: 1,
+                    collapsed: false,
+                    copy: None,
+                });
             }
             AgentEvent::ToolDone { ok, preview } => {
                 self.status = "thinking...".into();
-                self.push_line_styled(
-                    Style::Tool,
-                    format!("  {} {preview}", if ok { "✓" } else { "✗" }),
-                );
+                let body = markdown::StyledLine {
+                    spans: vec![markdown::Span {
+                        style: Style::Tool,
+                        text: format!("  {} {preview}", if ok { "✓" } else { "✗" }),
+                    }],
+                };
+                match self.display.back_mut() {
+                    Some(b) if b.head > 0 => {
+                        b.lines.push(body);
+                        self.lines_total += 1;
+                    }
+                    _ => self.push_block(Block::plain(body)),
+                }
             }
             AgentEvent::Usage(u) => {
                 self.last_usage = Some(u);
@@ -443,7 +579,13 @@ impl Tui {
                 self.cursor = 0;
                 Action::None
             }
-            Key::Tab | Key::Esc | Key::CtrlL | Key::CtrlZ | Key::Resize => Action::None,
+            Key::CtrlO => {
+                self.details = !self.details;
+                Action::None
+            }
+            Key::Tab | Key::Esc | Key::CtrlL | Key::CtrlZ | Key::Mouse(_) | Key::Resize => {
+                Action::None
+            }
         }
     }
 
@@ -510,46 +652,111 @@ impl Tui {
             .collect()
     }
 
-    fn visible(&self, height: usize, width: usize) -> Vec<markdown::StyledLine> {
-        let stream: Vec<markdown::StyledLine> = if self.stream.is_empty() {
-            Vec::new()
-        } else {
-            wrap(&self.stream, width)
-                .into_iter()
-                .map(|l| markdown::StyledLine {
-                    spans: vec![markdown::Span {
-                        style: Style::Assistant,
-                        text: l,
-                    }],
-                })
-                .collect()
-        };
+    /// The visible transcript rows, bottom-anchored, each tagged with where it
+    /// came from (blocks are indexed from the front of the deque).
+    fn window(&self, height: usize, width: usize) -> Vec<WindowRow> {
         let want = height + self.scroll;
-        let mut rev: Vec<markdown::StyledLine> = Vec::with_capacity(want);
-        for item in stream.iter().rev() {
-            if rev.len() >= want {
-                break;
-            }
-            rev.push(item.clone());
-        }
-        for line in self.display.iter().rev() {
-            if rev.len() >= want {
-                break;
-            }
-            for l in wrap_styled(line, width).into_iter().rev() {
+        let mut rev: Vec<WindowRow> = Vec::with_capacity(want);
+        if !self.stream.is_empty() {
+            for l in wrap(&self.stream, width).iter().rev() {
                 if rev.len() >= want {
                     break;
                 }
-                rev.push(l);
+                rev.push(WindowRow {
+                    line: markdown::StyledLine {
+                        spans: vec![markdown::Span {
+                            style: Style::Assistant,
+                            text: l.clone(),
+                        }],
+                    },
+                    origin: None,
+                });
             }
         }
-        let mut window: Vec<markdown::StyledLine> =
-            rev.into_iter().skip(self.scroll).take(height).collect();
+        'outer: for (bi, block) in self.display.iter().enumerate().rev() {
+            let shown = block.shown(self.details);
+            if shown < block.lines.len() {
+                if rev.len() >= want {
+                    break;
+                }
+                rev.push(WindowRow {
+                    line: markdown::StyledLine {
+                        spans: vec![markdown::Span {
+                            style: Style::Dim,
+                            text: format!("  … {} more (click)", block.lines.len() - shown),
+                        }],
+                    },
+                    origin: Some((bi, shown)),
+                });
+            }
+            for (li, line) in block.lines[..shown].iter().enumerate().rev() {
+                for l in wrap_styled(line, width).into_iter().rev() {
+                    if rev.len() >= want {
+                        break 'outer;
+                    }
+                    rev.push(WindowRow {
+                        line: l,
+                        origin: Some((bi, li)),
+                    });
+                }
+            }
+        }
+        let mut window: Vec<WindowRow> = rev.into_iter().skip(self.scroll).take(height).collect();
         window.reverse();
         while window.len() < height {
-            window.insert(0, markdown::StyledLine { spans: Vec::new() });
+            window.insert(
+                0,
+                WindowRow {
+                    line: markdown::StyledLine { spans: Vec::new() },
+                    origin: None,
+                },
+            );
         }
         window
+    }
+
+    /// Handle one mouse report. Coordinates are 1-based terminal cells.
+    fn on_mouse(&mut self, m: Mouse, rows: usize, cols: usize) {
+        let rows = rows.max(3);
+        let (_, n) = self.composer_window();
+        let height = rows - 2 - n;
+        match m.button {
+            MouseButton::WheelUp => self.scroll = self.scroll.saturating_add(3),
+            MouseButton::WheelDown => self.scroll = self.scroll.saturating_sub(3),
+            MouseButton::Left if m.press => {
+                if (2..2 + height).contains(&m.y) {
+                    let row = m.y - 2;
+                    let window = self.window(height, cols);
+                    let Some((bi, li)) = window.get(row).and_then(|w| w.origin) else {
+                        return;
+                    };
+                    let Some(block) = self.display.get_mut(bi) else {
+                        return;
+                    };
+                    if block.head > 0 {
+                        block.collapsed = !block.collapsed;
+                    }
+                    if let Some(text) = block.copy.clone() {
+                        copy_osc52(&text);
+                        self.status = "copiado (OSC 52); si no, Shift+arrastrar".into();
+                    }
+                    let _ = li;
+                } else if (2 + height..2 + height + n).contains(&m.y) {
+                    // Composer click: move the cursor to that cell.
+                    let line = self.composer_window().0 + (m.y - 2 - height);
+                    let lines = self.input_lines();
+                    let Some(text) = lines.get(line) else { return };
+                    let avail = cols.saturating_sub(2).max(1);
+                    if display_cols(text) > avail {
+                        return; // scrolled row: the mapping would lie
+                    }
+                    let mut idx: usize = lines[..line].iter().map(|l| l.chars().count() + 1).sum();
+                    idx += m.x.saturating_sub(3).min(text.chars().count());
+                    self.cursor = idx.min(self.input.len());
+                }
+            }
+            _ => {}
+        }
     }
 
     fn footer(&self, cols: usize) -> String {
@@ -597,7 +804,7 @@ impl Tui {
         out.push(plain(truncate(&self.header, cols)));
         let (_, n) = self.composer_window();
         let height = rows - 2 - n;
-        out.extend(self.visible(height, cols));
+        out.extend(self.window(height, cols).into_iter().map(|w| w.line));
         for row in self.composer_rows(cols) {
             out.push(plain(row));
         }
@@ -720,7 +927,7 @@ impl Terminal {
         let mut term = Terminal { rows: 24, cols: 80 };
         term.update_size();
         let mut out = io::stdout();
-        out.write_all(b"\x1b[?1049h\x1b[?25h\x1b[2J\x1b[?2004h")?;
+        out.write_all(b"\x1b[?1049h\x1b[?25h\x1b[2J\x1b[?2004h\x1b[?1000h\x1b[?1006h")?;
         out.flush()?;
         Ok(term)
     }
@@ -1068,6 +1275,11 @@ pub fn run(agent: &mut Agent) -> Result<()> {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.into()),
         };
+        if let Key::Mouse(m) = key {
+            let (rows, cols) = term.size();
+            tui.on_mouse(m, rows as usize, cols as usize);
+            continue;
+        }
         match tui.handle_key(key) {
             Action::Quit => return Ok(()),
             Action::None => {}
@@ -1372,8 +1584,8 @@ mod tests {
         l.spans.iter().map(|s| s.text.as_str()).collect()
     }
 
-    fn lines(v: Vec<markdown::StyledLine>) -> Vec<String> {
-        v.iter().map(joined).collect()
+    fn lines(v: Vec<WindowRow>) -> Vec<String> {
+        v.iter().map(|w| joined(&w.line)).collect()
     }
 
     #[test]
@@ -1383,16 +1595,16 @@ mod tests {
             t.push_line(format!("l{i}"));
         }
         let height = 5;
-        let bottom = lines(t.visible(height, 20));
+        let bottom = lines(t.window(height, 20));
         assert_eq!(bottom.last().unwrap(), "l29");
         t.handle_key(Key::PgUp);
-        let up = lines(t.visible(height, 20));
+        let up = lines(t.window(height, 20));
         assert_eq!(up.last().unwrap(), "l24");
         t.handle_key(Key::PgDn);
-        assert_eq!(lines(t.visible(height, 20)), bottom);
+        assert_eq!(lines(t.window(height, 20)), bottom);
         t.push_line("nuevo");
         assert_eq!(
-            lines(t.visible(height, 20)).last().unwrap(),
+            lines(t.window(height, 20)).last().unwrap(),
             "nuevo",
             "new output resets scroll"
         );
@@ -1402,13 +1614,14 @@ mod tests {
     fn streaming_text_is_wrapped_into_view() {
         let mut t = Tui::new("h".into());
         t.push_stream("hola mundo largo");
-        let text = lines(t.visible(10, 6)).join("\n");
+        let text = lines(t.window(10, 6)).join("\n");
         assert!(text.contains("hola"), "{text}");
         assert!(text.contains("mundo"), "{text}");
         t.commit_stream();
         assert!(t.stream.is_empty());
-        assert_eq!(joined(t.display.back().unwrap()), "hola mundo largo");
-        assert!(lines(t.visible(10, 6)).join("").contains("mundo"));
+        let last = t.display.back().unwrap().lines.last().unwrap();
+        assert_eq!(joined(last), "hola mundo largo");
+        assert!(lines(t.window(10, 6)).join("").contains("mundo"));
     }
 
     #[test]
@@ -1431,6 +1644,76 @@ mod tests {
         }));
         assert_eq!(ansi(Style::Error), "\x1b[31m");
         assert_eq!(ansi(Style::Assistant), "");
+    }
+
+    fn mouse(button: MouseButton, x: usize, y: usize) -> Mouse {
+        Mouse {
+            x,
+            y,
+            button,
+            press: true,
+            motion: false,
+        }
+    }
+
+    #[test]
+    fn mouse_collapses_tool_blocks_and_scrolls() {
+        let mut t = Tui::new("h".into());
+        t.on_event(AgentEvent::ToolStart("bash"));
+        t.on_event(AgentEvent::ToolDone {
+            ok: true,
+            preview: "ok",
+        });
+        // 10 rows: header, 7 transcript rows, composer, footer. The 2-line
+        // block is bottom-anchored, so its header is screen row 7.
+        t.on_mouse(mouse(MouseButton::Left, 1, 7), 10, 40);
+        assert!(t.display.back().unwrap().collapsed, "header click folds it");
+        let rows = lines(t.window(7, 40));
+        assert!(rows.iter().any(|r| r.contains("more (click)")), "{rows:?}");
+
+        t.on_mouse(mouse(MouseButton::WheelUp, 1, 3), 10, 40);
+        assert_eq!(t.scroll, 3, "wheel scrolls 3 lines");
+        t.on_mouse(mouse(MouseButton::WheelDown, 1, 3), 10, 40);
+        assert_eq!(t.scroll, 0);
+    }
+
+    #[test]
+    fn composer_click_places_the_cursor() {
+        let mut t = Tui::new("h".into());
+        for c in "hola".chars() {
+            t.handle_key(Key::Char(c));
+        }
+        assert_eq!(t.cursor, 4);
+        // Composer is the row above the footer; x=4 is after the first char.
+        t.on_mouse(mouse(MouseButton::Left, 4, 9), 10, 40);
+        assert_eq!(t.cursor, 1);
+    }
+
+    #[test]
+    fn fences_split_for_copyable_blocks() {
+        let segs = split_fences("antes\n```rust\nlet x = 1;\n```\ndespues\n");
+        assert_eq!(segs.len(), 3);
+        assert_eq!(segs[0].1, None);
+        assert_eq!(segs[1].0, "rust");
+        assert_eq!(segs[1].1.as_deref(), Some("let x = 1;\n"));
+        assert_eq!(segs[2].1, None);
+        // Unterminated fence: still streaming, so it stays text.
+        let segs = split_fences("x\n```sh\nls");
+        assert!(segs.iter().all(|s| s.1.is_none()), "{segs:?}");
+        let text: String = segs.iter().map(|s| s.0.as_str()).collect();
+        assert!(text.contains("```sh") && text.contains("ls"), "{text}");
+    }
+
+    #[test]
+    fn clicking_a_code_block_copies_it() {
+        let mut t = Tui::new("h".into());
+        t.push_stream("```sh\nls\n```");
+        t.commit_stream();
+        assert!(t.display.back().unwrap().copy.is_some());
+        assert!(joined(&t.display.back().unwrap().lines[0]).contains("[copy]"));
+        // 10 rows, one 2-line block: header is row 7.
+        t.on_mouse(mouse(MouseButton::Left, 1, 7), 10, 40);
+        assert!(t.status.contains("copiado"), "{}", t.status);
     }
 
     #[test]
@@ -1489,12 +1772,18 @@ mod tests {
         });
         t.on_event(AgentEvent::TurnDone);
         assert!(
-            t.display.iter().any(|l| joined(l) == "hola"),
+            t.display
+                .iter()
+                .flat_map(|b| b.lines.iter())
+                .any(|l| joined(l) == "hola"),
             "{:?}",
             t.display
         );
         assert!(
-            t.display.iter().any(|l| joined(l).contains("bash")),
+            t.display
+                .iter()
+                .flat_map(|b| b.lines.iter())
+                .any(|l| joined(l).contains("bash")),
             "{:?}",
             t.display
         );

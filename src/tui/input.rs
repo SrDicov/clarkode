@@ -22,7 +22,31 @@ pub enum Key {
     CtrlU,
     CtrlW,
     CtrlZ,
+    CtrlO,
+    Mouse(Mouse),
     Resize,
+}
+
+/// One SGR mouse report (1006). Coordinates are 1-based.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mouse {
+    pub x: usize,
+    pub y: usize,
+    pub button: MouseButton,
+    /// True for press, false for release.
+    pub press: bool,
+    /// Motion bit set (a drag).
+    pub motion: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+    WheelUp,
+    WheelDown,
+    Other,
 }
 
 /// Bracketed paste markers (DEC 2004).
@@ -60,10 +84,39 @@ pub fn parse_key(input: &[u8]) -> Option<(Key, usize)> {
         0x15 => (Key::CtrlU, 1),
         0x17 => (Key::CtrlW, 1),
         0x1a => (Key::CtrlZ, 1),
+        0x0f => (Key::CtrlO, 1),
         b'\r' | b'\n' => (Key::Enter, 1),
         0x7f | 0x08 => (Key::Backspace, 1),
         b'\t' => (Key::Tab, 1),
         0x1b => {
+            // SGR mouse: ESC [ < b ; x ; y M (press) or m (release).
+            if input.starts_with(b"\x1b[<") {
+                let end = input.iter().position(|b| *b == b'M' || *b == b'm')?;
+                let text = std::str::from_utf8(&input[3..end]).ok()?;
+                let mut it = text.split(';');
+                let b: u32 = it.next()?.parse().ok()?;
+                let x: usize = it.next()?.parse().ok()?;
+                let y: usize = it.next()?.parse().ok()?;
+                if it.next().is_some() {
+                    return None;
+                }
+                let button = match b & 0b1100_0011 {
+                    0 => MouseButton::Left,
+                    1 => MouseButton::Middle,
+                    2 => MouseButton::Right,
+                    64 => MouseButton::WheelUp,
+                    65 => MouseButton::WheelDown,
+                    _ => MouseButton::Other,
+                };
+                let mouse = Mouse {
+                    x,
+                    y,
+                    button,
+                    press: input[end] == b'M',
+                    motion: b & 32 != 0,
+                };
+                return Some((Key::Mouse(mouse), end + 1));
+            }
             // CSI / SS3 sequences; bare ESC when nothing follows.
             let seq: &[(&[u8], Key)] = &[
                 (b"\x1b[A", Key::Up),
@@ -118,6 +171,43 @@ mod tests {
             Key::Char(c) => c,
             other => panic!("expected char, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn mouse_sgr_sequences() {
+        let (k, used) = parse_key(b"\x1b[<0;10;5M").unwrap();
+        assert_eq!(used, 10);
+        assert_eq!(
+            k,
+            Key::Mouse(Mouse {
+                x: 10,
+                y: 5,
+                button: MouseButton::Left,
+                press: true,
+                motion: false,
+            })
+        );
+        let (k, _) = parse_key(b"\x1b[<64;3;2M").unwrap();
+        assert!(matches!(
+            k,
+            Key::Mouse(Mouse {
+                button: MouseButton::WheelUp,
+                ..
+            })
+        ));
+        let (k, _) = parse_key(b"\x1b[<0;10;5m").unwrap();
+        assert!(matches!(k, Key::Mouse(Mouse { press: false, .. })));
+        let (k, _) = parse_key(b"\x1b[<32;4;4M").unwrap();
+        assert!(matches!(
+            k,
+            Key::Mouse(Mouse {
+                motion: true,
+                button: MouseButton::Left,
+                ..
+            })
+        ));
+        assert!(parse_key(b"\x1b[<0;10").is_none(), "incomplete waits");
+        assert!(parse_key(b"\x1b[<0;x;5M").is_none(), "garbage is rejected");
     }
 
     #[test]
