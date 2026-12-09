@@ -15,9 +15,12 @@ use crate::{Agent, AgentEvent};
 mod input;
 pub mod markdown;
 pub mod media;
+mod render;
 mod theme;
 
 use input::{Key, Mouse, MouseButton, parse_key};
+#[cfg(test)]
+use render::{WindowRow, fmt_tokens, truncate};
 use theme::Style;
 
 const MAX_DISPLAY_LINES: usize = 4000;
@@ -36,9 +39,6 @@ const MAX_KEY_SEQ: usize = 8;
 const PASTE_WATCHDOG: Duration = Duration::from_millis(100);
 /// Cap for one pasted text.
 const MAX_PASTE: usize = 1 << 20;
-/// Composer grows from 1 to this many rows.
-const MAX_COMPOSER_ROWS: usize = 6;
-
 /// Every VT mode the TUI can enable, disabled in reverse order. Unsupported
 /// modes are ignored by the terminal, so this is always safe to emit.
 const TEARDOWN: &[u8] =
@@ -120,15 +120,6 @@ impl Block {
     }
 }
 
-/// One row of the viewport, with where it came from so mouse clicks can map
-/// screen coordinates back to a block.
-#[derive(Clone, Debug, PartialEq)]
-struct WindowRow {
-    line: markdown::StyledLine,
-    /// (block index, line index) when the row comes from the transcript.
-    origin: Option<(usize, usize)>,
-}
-
 fn take_resized() -> bool {
     RESIZED.swap(false, std::sync::atomic::Ordering::SeqCst)
 }
@@ -204,82 +195,6 @@ fn split_fences(text: &str) -> Vec<(String, Option<String>)> {
     out
 }
 
-/// Hard-wrap one styled line at `width`, keeping each span's style.
-fn wrap_styled(line: &markdown::StyledLine, width: usize) -> Vec<markdown::StyledLine> {
-    let width = width.max(1);
-    let mut out = Vec::new();
-    let mut cur: Vec<markdown::Span> = Vec::new();
-    let mut cur_w = 0;
-    for span in &line.spans {
-        let mut chunk = String::new();
-        for ch in span.text.chars() {
-            let cw = markdown::char_width(ch);
-            if cur_w > 0 && cur_w + cw > width {
-                if !chunk.is_empty() {
-                    cur.push(markdown::Span {
-                        link: None,
-                        style: span.style,
-                        text: std::mem::take(&mut chunk),
-                    });
-                }
-                out.push(markdown::StyledLine {
-                    spans: std::mem::take(&mut cur),
-                });
-                cur_w = 0;
-            }
-            chunk.push(ch);
-            cur_w += cw;
-        }
-        if !chunk.is_empty() {
-            cur.push(markdown::Span {
-                link: None,
-                style: span.style,
-                text: chunk,
-            });
-        }
-    }
-    out.push(markdown::StyledLine { spans: cur });
-    out
-}
-
-/// Send text to the terminal clipboard via OSC 52. Terminals that ignore it
-/// leave the user with Shift+drag, which the status line says.
-fn copy_osc52(text: &str) {
-    let mut b64 = Vec::new();
-    crate::deepseek::base64_encode_into(text.as_bytes(), &mut b64);
-    let seq = format!("\x1b]52;c;{}\x07", String::from_utf8_lossy(&b64));
-    let mut out = std::io::stdout();
-    let _ = out.write_all(seq.as_bytes());
-    let _ = out.flush();
-}
-
-/// Display columns of a plain string.
-fn display_cols(s: &str) -> usize {
-    markdown::display_width(s)
-}
-
-fn truncate(s: &str, width: usize) -> String {
-    s.chars().take(width).collect()
-}
-
-/// Compact token count for tight status lines: 923, 1.6k, 12.3k, 1.2M.
-fn fmt_tokens(n: u64) -> String {
-    if n >= 1_000_000 {
-        format!("{:.1}M", n as f64 / 1e6)
-    } else if n >= 1_000 {
-        format!("{:.1}k", n as f64 / 1e3)
-    } else {
-        n.to_string()
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Action {
-    None,
-    Submit,
-    Quit,
-}
-
 pub struct Tui {
     header: String,
     display: std::collections::VecDeque<Block>,
@@ -301,6 +216,8 @@ pub struct Tui {
     pending_input: Vec<u8>,
     /// Complete keys from during a turn, applied to the composer after it.
     queued: Vec<Key>,
+    /// Selected row of the `/` popup.
+    popup_sel: usize,
     frame_buf: String,
     draw_error: Option<io::Error>,
 }
@@ -326,6 +243,7 @@ impl Tui {
             rss_kb: 0,
             pending_input: Vec::new(),
             queued: Vec::new(),
+            popup_sel: 0,
             frame_buf: String::new(),
             draw_error: None,
         }
@@ -370,6 +288,22 @@ impl Tui {
         self.display.clear();
         self.stream.clear();
         self.scroll = 0;
+    }
+
+    /// Commands matching what is typed so far (`/` + name, no argument yet).
+    fn popup_items(&self) -> Vec<(&'static str, &'static str)> {
+        let text: String = self.input.iter().collect();
+        let Some(frag) = text.strip_prefix('/') else {
+            return Vec::new();
+        };
+        if frag.chars().any(char::is_whitespace) {
+            return Vec::new();
+        }
+        COMMANDS
+            .iter()
+            .filter(|(name, _)| name.starts_with(frag))
+            .copied()
+            .collect()
     }
 
     /// Keys typed while the turn was running: scrolling and details apply
@@ -590,6 +524,10 @@ impl Tui {
                 Action::None
             }
             Key::Up => {
+                if !self.popup_items().is_empty() {
+                    self.popup_sel = self.popup_sel.saturating_sub(1);
+                    return Action::None;
+                }
                 if !self.history.is_empty() {
                     let idx = match self.hist_idx {
                         Some(i) => i.saturating_sub(1),
@@ -602,6 +540,11 @@ impl Tui {
                 Action::None
             }
             Key::Down => {
+                if !self.popup_items().is_empty() {
+                    self.popup_sel =
+                        (self.popup_sel + 1).min(self.popup_items().len().saturating_sub(1));
+                    return Action::None;
+                }
                 match self.hist_idx {
                     Some(i) if i + 1 < self.history.len() => {
                         self.hist_idx = Some(i + 1);
@@ -646,9 +589,21 @@ impl Tui {
                 self.details = !self.details;
                 Action::None
             }
-            Key::Tab | Key::Esc | Key::CtrlL | Key::CtrlZ | Key::Mouse(_) | Key::Resize => {
+            Key::Tab => {
+                if let Some((name, _)) = self.popup_items().get(self.popup_sel) {
+                    self.input = format!("/{name} ").chars().collect();
+                    self.cursor = self.input.len();
+                }
                 Action::None
             }
+            Key::Esc => {
+                if !self.popup_items().is_empty() {
+                    self.input.clear();
+                    self.cursor = 0;
+                }
+                Action::None
+            }
+            Key::CtrlL | Key::CtrlZ | Key::Mouse(_) | Key::Resize => Action::None,
         }
     }
 
@@ -663,286 +618,13 @@ impl Tui {
         self.cursor = 0;
         prompt
     }
+}
 
-    /// Logical composer lines: the input split at real newlines.
-    fn input_lines(&self) -> Vec<String> {
-        let text: String = self.input.iter().collect();
-        let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
-        if lines.is_empty() {
-            lines.push(String::new());
-        }
-        lines
-    }
-
-    /// (first visible line, number of visible lines): at most 6, following
-    /// the cursor.
-    fn composer_window(&self) -> (usize, usize) {
-        let total = self.input_lines().len();
-        let n = total.min(MAX_COMPOSER_ROWS);
-        let cur = self.cursor_line();
-        let start = if cur < n { 0 } else { cur + 1 - n };
-        (start, n)
-    }
-
-    /// Index of the line that holds the cursor.
-    fn cursor_line(&self) -> usize {
-        self.input[..self.cursor]
-            .iter()
-            .filter(|c| **c == '\n')
-            .count()
-    }
-
-    /// Rendered composer rows, one per logical line of the window.
-    fn composer_rows(&self, cols: usize) -> Vec<String> {
-        let lines = self.input_lines();
-        let (start, n) = self.composer_window();
-        let avail = cols.saturating_sub(2).max(1);
-        (start..start + n)
-            .map(|i| {
-                let l = &lines[i];
-                let mark = if i == 0 {
-                    if self.plan { "◈ " } else { "› " }
-                } else {
-                    "  "
-                };
-                let shown = if display_cols(l) > avail {
-                    l.chars().skip(display_cols(l) - avail).collect()
-                } else {
-                    l.clone()
-                };
-                truncate(&format!("{mark}{shown}"), cols)
-            })
-            .collect()
-    }
-
-    /// The visible transcript rows, bottom-anchored, each tagged with where it
-    /// came from (blocks are indexed from the front of the deque).
-    fn window(&self, height: usize, width: usize) -> Vec<WindowRow> {
-        let want = height + self.scroll;
-        let mut rev: Vec<WindowRow> = Vec::with_capacity(want);
-        if !self.stream.is_empty() {
-            for l in wrap(&self.stream, width).iter().rev() {
-                if rev.len() >= want {
-                    break;
-                }
-                rev.push(WindowRow {
-                    line: markdown::StyledLine {
-                        spans: vec![markdown::Span {
-                            link: None,
-                            style: Style::Assistant,
-                            text: l.clone(),
-                        }],
-                    },
-                    origin: None,
-                });
-            }
-        }
-        'outer: for (bi, block) in self.display.iter().enumerate().rev() {
-            let shown = block.shown(self.details);
-            if shown < block.lines.len() {
-                if rev.len() >= want {
-                    break;
-                }
-                rev.push(WindowRow {
-                    line: markdown::StyledLine {
-                        spans: vec![markdown::Span {
-                            link: None,
-                            style: Style::Dim,
-                            text: format!("  … {} more (click)", block.lines.len() - shown),
-                        }],
-                    },
-                    origin: Some((bi, shown)),
-                });
-            }
-            for (li, line) in block.lines[..shown].iter().enumerate().rev() {
-                for l in wrap_styled(line, width).into_iter().rev() {
-                    if rev.len() >= want {
-                        break 'outer;
-                    }
-                    rev.push(WindowRow {
-                        line: l,
-                        origin: Some((bi, li)),
-                    });
-                }
-            }
-        }
-        let mut window: Vec<WindowRow> = rev.into_iter().skip(self.scroll).take(height).collect();
-        window.reverse();
-        while window.len() < height {
-            window.insert(
-                0,
-                WindowRow {
-                    line: markdown::StyledLine { spans: Vec::new() },
-                    origin: None,
-                },
-            );
-        }
-        window
-    }
-
-    /// Handle one mouse report. Coordinates are 1-based terminal cells.
-    fn on_mouse(&mut self, m: Mouse, rows: usize, cols: usize) {
-        let rows = rows.max(3);
-        let (_, n) = self.composer_window();
-        let height = rows - 2 - n;
-        match m.button {
-            MouseButton::WheelUp => self.scroll = self.scroll.saturating_add(3),
-            MouseButton::WheelDown => self.scroll = self.scroll.saturating_sub(3),
-            MouseButton::Left if m.press => {
-                if (2..2 + height).contains(&m.y) {
-                    let row = m.y - 2;
-                    let window = self.window(height, cols);
-                    let Some((bi, li)) = window.get(row).and_then(|w| w.origin) else {
-                        return;
-                    };
-                    let Some(block) = self.display.get_mut(bi) else {
-                        return;
-                    };
-                    if block.head > 0 {
-                        block.collapsed = !block.collapsed;
-                    }
-                    if let Some(text) = block.copy.clone() {
-                        copy_osc52(&text);
-                        self.status = "copiado (OSC 52); si no, Shift+arrastrar".into();
-                    }
-                    let _ = li;
-                } else if (2 + height..2 + height + n).contains(&m.y) {
-                    // Composer click: move the cursor to that cell.
-                    let line = self.composer_window().0 + (m.y - 2 - height);
-                    let lines = self.input_lines();
-                    let Some(text) = lines.get(line) else { return };
-                    let avail = cols.saturating_sub(2).max(1);
-                    if display_cols(text) > avail {
-                        return; // scrolled row: the mapping would lie
-                    }
-                    let mut idx: usize = lines[..line].iter().map(|l| l.chars().count() + 1).sum();
-                    idx += m.x.saturating_sub(3).min(text.chars().count());
-                    self.cursor = idx.min(self.input.len());
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn footer(&self, cols: usize) -> String {
-        let m = self.metrics;
-        let total = m.cache_hit + m.cache_miss;
-        let pct = m
-            .cache_hit
-            .checked_mul(100)
-            .and_then(|n| n.checked_div(total))
-            .unwrap_or(0);
-        let right = format!(
-            "ctx {} · {:.0}t/s · in {} out {} · ${:.4} · cache {}% · {:.1}MiB",
-            fmt_tokens(m.context_tokens as u64),
-            m.speed_tps,
-            fmt_tokens(m.in_tokens),
-            fmt_tokens(m.out_tokens),
-            m.cost_usd,
-            pct,
-            self.rss_kb as f64 / 1024.0
-        );
-        let left = format!(" {}{}", if self.plan { "PLAN · " } else { "" }, self.status);
-        // The metrics are the point of the footer: cut the status, not them.
-        let left = truncate(&left, cols.saturating_sub(right.chars().count()));
-        let pad = cols.saturating_sub(left.chars().count() + right.chars().count());
-        truncate(&format!("{left}{}{right}", " ".repeat(pad)), cols)
-    }
-
-    #[cfg(test)]
-    fn frame(&self, rows: usize, cols: usize) -> Vec<String> {
-        self.frame_styled(rows, cols)
-            .iter()
-            .map(|l| l.spans.iter().map(|s| s.text.as_str()).collect())
-            .collect()
-    }
-
-    fn frame_styled(&self, rows: usize, cols: usize) -> Vec<markdown::StyledLine> {
-        let rows = rows.max(3);
-        let mut out = Vec::with_capacity(rows);
-        let plain = |s: String| markdown::StyledLine {
-            spans: vec![markdown::Span {
-                link: None,
-                style: Style::Plain,
-                text: s,
-            }],
-        };
-        out.push(plain(truncate(&self.header, cols)));
-        let (_, n) = self.composer_window();
-        let height = rows - 2 - n;
-        out.extend(self.window(height, cols).into_iter().map(|w| w.line));
-        for row in self.composer_rows(cols) {
-            out.push(plain(row));
-        }
-        out.push(plain(truncate(&self.footer(cols), cols)));
-        out
-    }
-
-    pub fn cursor(&self, rows: usize, cols: usize) -> (usize, usize) {
-        let rows = rows.max(3);
-        let (start, n) = self.composer_window();
-        let line = self.cursor_line();
-        let col_in_line = self.input[..self.cursor]
-            .iter()
-            .rev()
-            .take_while(|c| **c != '\n')
-            .count();
-        // 1-based ANSI row of the composer line that holds the cursor.
-        let input_row = rows - n + (line - start);
-        (input_row, (3 + col_in_line).min(cols.max(1)))
-    }
-
-    fn draw(&mut self, term: &mut Terminal) -> io::Result<()> {
-        self.refresh_rss();
-        let (rows, cols) = term.size();
-        let (rows, cols) = (rows as usize, cols as usize);
-        self.cols = cols;
-        let frame = self.frame_styled(rows, cols);
-        // Synchronized output: the terminal paints the frame atomically.
-        // Unknown private modes are ignored, so no capability query is needed.
-        let sync = std::env::var_os("CLARKODE_SYNC").is_none_or(|v| v != "0");
-        let mut out = std::mem::take(&mut self.frame_buf);
-        out.clear();
-        if sync {
-            out.push_str("\x1b[?2026h");
-        }
-        out.push_str("\x1b[H");
-        for (i, line) in frame.iter().enumerate() {
-            if i == 0 {
-                out.push_str("\x1b[7m");
-            }
-            for span in &line.spans {
-                if let Some(url) = &span.link {
-                    out.push_str(&format!("\x1b]8;;{url}\x1b\\"));
-                }
-                let styled = theme::write_style(span.style, &mut out);
-                out.push_str(&span.text);
-                if styled {
-                    out.push_str("\x1b[0m");
-                }
-                if span.link.is_some() {
-                    out.push_str("\x1b]8;;\x1b\\");
-                }
-            }
-            if i == 0 {
-                out.push_str("\x1b[0m");
-            }
-            out.push_str("\x1b[K");
-            if i + 1 < frame.len() {
-                out.push_str("\r\n");
-            }
-        }
-        // Clear below: after a resize the old frame may be taller.
-        out.push_str("\x1b[J");
-        let (r, c) = self.cursor(rows, cols);
-        out.push_str(&format!("\x1b[{r};{c}H"));
-        if sync {
-            out.push_str("\x1b[?2026l");
-        }
-        let res = term.write_all(out.as_bytes());
-        self.frame_buf = out;
-        res
-    }
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    None,
+    Submit,
+    Quit,
 }
 
 enum In {
@@ -1116,6 +798,24 @@ impl Drop for Terminal {
         restore_terminal();
     }
 }
+
+/// Every slash command with a one-line description. The parser below is the
+/// source of truth for behaviour; a test keeps this table in sync.
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("help", "ayuda y atajos"),
+    ("model", "modelo: flash|pro|<nombre>"),
+    ("effort", "esfuerzo: none|low|high|max"),
+    ("plan", "modo solo lectura on|off|toggle"),
+    ("session", "lista, cambia o crea sesiones"),
+    ("rename", "renombra una sesión"),
+    ("models", "modelos que anuncia el endpoint"),
+    ("img", "preview de una imagen"),
+    ("status", "estado de la sesión"),
+    ("undo", "deshace el último turno"),
+    ("compact", "compacta la historia"),
+    ("clear", "archiva y abre sesión nueva"),
+    ("exit", "sale"),
+];
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -1337,7 +1037,14 @@ pub fn run(agent: &mut Agent) -> Result<()> {
     );
     let mut term = Terminal::enter()?;
     let mut tui = Tui::new(header);
-    tui.push_line("Escribe un prompt. Ctrl-D sale, Ctrl-C cancela.");
+    tui.push_line_styled(
+        Style::Heading,
+        format!(" clarkode {} · {}", crate::VERSION, agent.model()),
+    );
+    tui.push_line_styled(
+        Style::Dim,
+        " Enter envía · Ctrl-J nueva línea · / comandos (Tab completa) · PgUp/PgDn scroll · ratón: rueda y clic · Ctrl-D sale",
+    );
 
     loop {
         tui.set_plan(agent.plan_mode());
@@ -1744,6 +1451,36 @@ mod tests {
             button,
             press: true,
             motion: false,
+        }
+    }
+
+    #[test]
+    fn popup_filters_and_completes() {
+        let mut t = Tui::new("h".into());
+        t.handle_key(Key::Char('/'));
+        assert!(t.popup_items().len() >= 5, "every command on a bare /");
+        for c in "pla".chars() {
+            t.handle_key(Key::Char(c));
+        }
+        let items = t.popup_items();
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].0, "plan");
+        t.handle_key(Key::Tab);
+        assert_eq!(t.input.iter().collect::<String>(), "/plan ");
+        assert!(t.popup_items().is_empty(), "an argument hides the popup");
+        // Escape clears an open popup line.
+        let mut t = Tui::new("h".into());
+        for c in "/he".chars() {
+            t.handle_key(Key::Char(c));
+        }
+        t.handle_key(Key::Esc);
+        assert!(t.input.is_empty());
+        // The table and the parser cannot drift.
+        for (name, _) in COMMANDS {
+            assert!(
+                parse_command(name).is_ok(),
+                "table lists unparsable /{name}"
+            );
         }
     }
 

@@ -795,7 +795,20 @@ mod tests {
             assert_eq!(s.compact(keep).unwrap(), 1, "messages dropped");
             s.sync().unwrap();
         }
-        let s = Session::open(&dir).unwrap();
+        // A parallel test can fork a child that briefly inherits this lock's
+        // fd (flock is shared by the duplicated description until exec), so a
+        // first open may see it busy for a few milliseconds.
+        let mut s = None;
+        for _ in 0..50 {
+            match Session::open(&dir) {
+                Ok(ok) => {
+                    s = Some(ok);
+                    break;
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        let s = s.expect("lock is released after the writer is dropped");
         assert_eq!(s.usage.in_tokens, 300);
         assert_eq!(s.usage.out_tokens, 40);
         assert_eq!(s.usage.cache_hit, 200);
