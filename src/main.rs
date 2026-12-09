@@ -444,6 +444,8 @@ struct Agent {
     base: BaseUrl,
     api_key: String,
     last_usage: Option<core::Usage>,
+    cache_hit_total: u64,
+    cache_miss_total: u64,
     plan_mode: bool,
 }
 
@@ -487,6 +489,8 @@ impl Agent {
             base,
             api_key,
             last_usage: None,
+            cache_hit_total: 0,
+            cache_miss_total: 0,
             plan_mode: false,
         })
     }
@@ -600,13 +604,17 @@ impl Agent {
 
     fn status(&self) -> String {
         let usage = self.last_usage.unwrap_or_default();
+        let total = self.cache_hit_total + self.cache_miss_total;
+        let pct = (self.cache_hit_total * 100).checked_div(total).unwrap_or(0);
         format!(
-            "model {} · effort {} · plan {} · {} msgs · {:.1} KiB historia · último turno: prompt {} (cache {}/{})",
+            "model {} · effort {} · plan {} · {} msgs · {:.1} KiB historia · cache sesión {}/{} ({pct}%) · último turno: prompt {} (cache {}/{})",
             self.model,
             self.effort.as_str(),
             if self.plan_mode { "on" } else { "off" },
             self.session.messages.len(),
             self.session.history_bytes() as f64 / 1024.0,
+            self.cache_hit_total,
+            total,
             usage.prompt_tokens,
             usage.cache_hit,
             usage.cache_hit + usage.cache_miss
@@ -625,6 +633,8 @@ impl Agent {
         self.session.append(msg)?;
         loop {
             let (wire, calls, usage) = self.request(sink)?;
+            self.cache_hit_total += usage.cache_hit as u64;
+            self.cache_miss_total += usage.cache_miss as u64;
             self.last_usage = Some(usage);
             sink(AgentEvent::Usage(usage));
             self.session.append(StoredMessage {
@@ -1381,6 +1391,27 @@ mod tests {
         assert!(
             !String::from_utf8_lossy(&req3).contains("reasoning_content"),
             "reasoning must be dropped at the next user turn"
+        );
+        // Cache invariant: the prefix may only be APPENDED to, except for the
+        // protocol-mandated reasoning drop on the last assistant message.
+        let body2: serde_json::Value = serde_json::from_slice(&req2).unwrap();
+        let body3: serde_json::Value = serde_json::from_slice(&req3).unwrap();
+        let m2 = body2["messages"].as_array().unwrap().clone();
+        let m3 = body3["messages"].as_array().unwrap().clone();
+        assert!(m3.len() > m2.len(), "a user turn only appends messages");
+        let mut expected = m2.clone();
+        let last = expected
+            .iter()
+            .rposition(|m| m["role"] == "assistant")
+            .unwrap();
+        expected[last]
+            .as_object_mut()
+            .unwrap()
+            .remove("reasoning_content");
+        assert_eq!(
+            &m3[..expected.len()],
+            &expected[..],
+            "the reasoning drop is the ONLY mutation of history"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
