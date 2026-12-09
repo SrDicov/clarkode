@@ -547,6 +547,60 @@ mod tests {
 
     #[cfg(feature = "tls")]
     #[test]
+    fn chunked_edge_cases() {
+        // extension after the size
+        let raw =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4;ext=1\r\nhola\r\n0\r\n\r\n";
+        let mut r = Cursor::new(raw.to_vec());
+        let h = read_head(&mut r).unwrap();
+        let mut body = Body::new(&mut r, &h);
+        let mut out = String::new();
+        body.read_to_string(&mut out).unwrap();
+        assert_eq!(out, "hola");
+
+        // EOF mid-chunk
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nab";
+        let mut r = Cursor::new(raw.to_vec());
+        let h = read_head(&mut r).unwrap();
+        let mut body = Body::new(&mut r, &h);
+        let mut out = Vec::new();
+        assert!(body.read_to_end(&mut out).is_err());
+
+        // chunk size overflow
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffffffff\r\n";
+        let mut r = Cursor::new(raw.to_vec());
+        let h = read_head(&mut r).unwrap();
+        let mut body = Body::new(&mut r, &h);
+        let mut out = Vec::new();
+        match body.read_to_end(&mut out) {
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::InvalidData),
+            Ok(_) => panic!("overflow must fail"),
+        }
+    }
+
+    #[test]
+    fn fuzz_http_never_panics() {
+        let mut st = 0x1234_5678_9abc_def1;
+        for _ in 0..5000 {
+            let len = (crate::core::test_rand(&mut st) % 2048) as usize;
+            let input: Vec<u8> = (0..len)
+                .map(|_| (crate::core::test_rand(&mut st) & 0xff) as u8)
+                .collect();
+            let mut r = Cursor::new(input);
+            if let Ok(h) = read_head(&mut r) {
+                let mut body = Body::new(&mut r, &h);
+                let mut sink = [0u8; 256];
+                for _ in 0..8 {
+                    match body.read(&mut sink) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn error_body_is_capped() {
         let data = vec![b'x'; 100_000];
         let got = read_body_capped(&mut Cursor::new(data), 64 * 1024).unwrap();

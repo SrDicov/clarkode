@@ -778,6 +778,18 @@ mod tests {
     }
 
     #[test]
+    fn fuzz_log_lines_never_panic() {
+        let mut st = 0xdead_beef_cafe_f00d;
+        for _ in 0..5000 {
+            let len = (crate::core::test_rand(&mut st) % 1024) as usize;
+            let input: Vec<u8> = (0..len)
+                .map(|_| (crate::core::test_rand(&mut st) & 0xff) as u8)
+                .collect();
+            let _ = parse_log_line(&input);
+        }
+    }
+
+    #[test]
     fn result_store_fifo() {
         let dir = tmpdir("fifo");
         let mut s = Session::open_with_budget(&dir, 10).unwrap();

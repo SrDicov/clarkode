@@ -696,6 +696,19 @@ mod tests {
     }
 
     #[test]
+    fn fuzz_sse_never_panics() {
+        let mut st = 0x2545_f491_4f6c_dd1d;
+        for _ in 0..5000 {
+            let len = (crate::core::test_rand(&mut st) % 4096) as usize;
+            let input: Vec<u8> = (0..len)
+                .map(|_| (crate::core::test_rand(&mut st) & 0xff) as u8)
+                .collect();
+            let mut r = SseReader::new(io::Cursor::new(input));
+            while let Ok(Some(_)) = r.next_event() {}
+        }
+    }
+
+    #[test]
     fn sse_utf8_bom_is_stripped() {
         assert_eq!(events(b"\xef\xbb\xbfdata: x\n\n"), vec!["x".to_string()]);
     }

@@ -26,21 +26,23 @@ static RESIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// locks: a panic can happen while stdout is locked, and the hook must not
 /// deadlock. `try_lock` prefers no restore over a deadlock.
 fn restore_terminal() {
+    restore_terminal_fds(libc::STDOUT_FILENO, libc::STDIN_FILENO);
+}
+
+/// Testable core: restore `orig` termios on `tty_fd` and emit the escape
+/// sequence on `out_fd`.
+fn restore_terminal_fds(out_fd: libc::c_int, tty_fd: libc::c_int) {
     if let Ok(mut g) = ORIG_TERMIOS.try_lock()
         && let Some(orig) = g.take()
     {
-        // SAFETY: `orig` came from tcgetattr(0) and fd 0 is the terminal.
-        unsafe { libc::tcsetattr(0, libc::TCSANOW, &orig) };
+        // SAFETY: `orig` came from tcgetattr on this tty.
+        unsafe { libc::tcsetattr(tty_fd, libc::TCSANOW, &orig) };
     }
     let escape = b"\x1b[?1049l\x1b[?25h\r\n";
     // SAFETY: async-signal-safe write(2) of a static buffer; no allocation and
     // no Rust stdio lock, so it is safe inside a panic hook.
     unsafe {
-        libc::write(
-            libc::STDOUT_FILENO,
-            escape.as_ptr() as *const libc::c_void,
-            escape.len(),
-        );
+        libc::write(out_fd, escape.as_ptr() as *const libc::c_void, escape.len());
     }
 }
 
@@ -924,6 +926,102 @@ mod tests {
         assert_eq!(f[0], " h");
         assert_eq!(f[rows - 2], "› ", "input row");
         assert!(f.contains(&"dos".to_string()), "{f:?}");
+    }
+
+    #[test]
+    fn restore_writes_escape_and_restores_termios() {
+        // SAFETY: plain POSIX pty setup on fds owned by this test.
+        let (master, slave) = unsafe {
+            let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(master >= 0, "posix_openpt");
+            assert_eq!(libc::grantpt(master), 0);
+            assert_eq!(libc::unlockpt(master), 0);
+            let name = libc::ptsname(master);
+            assert!(!name.is_null());
+            let slave = libc::open(name, libc::O_RDWR | libc::O_NOCTTY);
+            assert!(slave >= 0, "open slave");
+            (master, slave)
+        };
+        let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(slave, &mut orig) }, 0);
+        *ORIG_TERMIOS.lock().unwrap() = Some(orig);
+        let mut echoed = orig;
+        echoed.c_lflag |= libc::ECHO;
+        assert_eq!(unsafe { libc::tcsetattr(slave, libc::TCSANOW, &echoed) }, 0);
+
+        restore_terminal_fds(slave, slave);
+
+        let mut now: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(slave, &mut now) }, 0);
+        assert_eq!(
+            now.c_lflag & libc::ECHO,
+            orig.c_lflag & libc::ECHO,
+            "termios restored"
+        );
+
+        let mut buf = [0u8; 64];
+        let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        assert!(n > 0, "escape written");
+        assert!(
+            buf[..n as usize].starts_with(b"\x1b[?1049l\x1b[?25h"),
+            "{:?}",
+            &buf[..n as usize]
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+    }
+
+    #[test]
+    fn adversarial_input_is_safe() {
+        let mut t = Tui::new("h".into());
+        for _ in 0..10_000 {
+            t.handle_key(Key::Char('a'));
+        }
+        let f = t.frame(24, 80);
+        assert_eq!(f.len(), 24);
+        assert!(f[22].contains('a'), "input row still renders the tail");
+        assert!(parse_key(b"\x00").is_none(), "NUL is not a key");
+        assert!(parse_key(&[0xff]).is_none(), "invalid UTF-8 lead waits");
+        assert!(
+            parse_key(b"\x1b]0;title\x07").is_some(),
+            "OSC falls back to Esc"
+        );
+        assert!(
+            parse_key(b"\x1b[999;999H").is_some(),
+            "unknown CSI falls back"
+        );
+    }
+
+    #[test]
+    fn fuzz_key_parsing_never_panics() {
+        let mut st = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..5000 {
+            let len = (crate::core::test_rand(&mut st) % 12) as usize;
+            let input: Vec<u8> = (0..len)
+                .map(|_| (crate::core::test_rand(&mut st) & 0xff) as u8)
+                .collect();
+            let _ = parse_key(&input);
+        }
+    }
+
+    #[test]
+    fn fuzz_wrap_respects_width() {
+        let mut st = 0xabcdef01_23456789;
+        for _ in 0..5000 {
+            let width = (crate::core::test_rand(&mut st) % 40 + 1) as usize;
+            let len = (crate::core::test_rand(&mut st) % 200) as usize;
+            let text: String = (0..len)
+                .map(|_| {
+                    char::from_u32((crate::core::test_rand(&mut st) % 0x10ffff) as u32)
+                        .unwrap_or('x')
+                })
+                .collect();
+            for line in wrap(&text, width) {
+                assert!(line.chars().count() <= width, "{line:?} > {width}");
+            }
+        }
     }
 
     #[test]

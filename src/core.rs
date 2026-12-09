@@ -229,6 +229,17 @@ pub fn json_escape_into(s: &str, out: &mut Vec<u8>) {
     out.push(b'"');
 }
 
+/// Deterministic xorshift for fuzz-style tests in any module.
+#[cfg(test)]
+pub fn test_rand(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,5 +272,6 @@ mod tests {
         assert_eq!(retry_decision(Some(400), None, true, 0), Never);
         assert_eq!(retry_decision(Some(429), None, false, 0), Never);
         assert_eq!(retry_decision(Some(429), None, true, MAX_ATTEMPTS), Never);
+        assert_eq!(retry_decision(Some(429), Some(u64::MAX), true, 0), d(60));
     }
 }

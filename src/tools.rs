@@ -49,7 +49,13 @@ fn render_stored(session: &Session, id: u64, size: u64) -> Result<String> {
     ))
 }
 
+const MAX_FSIZE: u64 = 64 << 20;
+
 fn run_bash(session: &mut Session, args: &[u8]) -> Result<ToolRun> {
+    run_bash_limited(session, args, MAX_FSIZE)
+}
+
+fn run_bash_limited(session: &mut Session, args: &[u8], fsize: u64) -> Result<ToolRun> {
     #[derive(Deserialize)]
     struct Args {
         command: String,
@@ -71,10 +77,18 @@ fn run_bash(session: &mut Session, args: &[u8]) -> Result<ToolRun> {
         .stdin(Stdio::null())
         .stdout(Stdio::from(file.try_clone()?))
         .stderr(Stdio::from(file));
-    // SAFETY: setpgid(2) is async-signal-safe and runs between fork and exec.
+    // SAFETY: setpgid/setrlimit are async-signal-safe and run between fork and exec.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // A runaway command must not fill a 1 GB disk before the timeout.
+            let lim = libc::rlimit {
+                rlim_cur: fsize,
+                rlim_max: fsize,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &lim) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -106,6 +120,9 @@ fn run_bash(session: &mut Session, args: &[u8]) -> Result<ToolRun> {
         Some(s) => Some(s),
         None => child.wait().ok(),
     };
+    // Grandchildren may outlive the shell (e.g. `sleep 30 &`): kill the group.
+    // SAFETY: kill(2) on the child's process group; ESRCH is harmless.
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
     let mut head = format!(
         "exit: {}\n",
         status
@@ -150,23 +167,24 @@ fn read_file(session: &mut Session, args: &[u8]) -> Result<ToolRun> {
             a.path
         )));
     }
-    let size = meta.len();
-    if size <= INLINE_LIMIT as u64 {
-        let bytes = std::fs::read(&a.path)?;
-        let out = ToolOutput::Inline(
-            String::from_utf8_lossy(&bytes)
-                .into_owned()
-                .into_boxed_str(),
-        );
-        return Ok(ToolRun::ok(out.text()));
-    }
-    // ponytail: at most 8 MiB of a file is stored; upgrade by paging the rest
-    // through the result store with a user-provided byte range.
+    // Never trust metadata().len(): /proc files are regular with len 0, and a
+    // file can grow while it is read. Always bound the read.
+    // ponytail: at most 8 MiB is stored; upgrade with a user-provided byte range.
     const MAX_READ: u64 = 8 << 20;
     let mut f = std::fs::File::open(&a.path)?;
-    let (id, stored) = session.store_reader(&mut f.by_ref().take(MAX_READ))?;
-    let note = if size > stored {
-        format!(" (truncated, file is {size} bytes)")
+    let mut head = Vec::with_capacity(INLINE_LIMIT + 1);
+    (&mut f)
+        .take((INLINE_LIMIT + 1) as u64)
+        .read_to_end(&mut head)?;
+    if head.len() <= INLINE_LIMIT {
+        let out = ToolOutput::Inline(String::from_utf8_lossy(&head).into_owned().into_boxed_str());
+        return Ok(ToolRun::ok(out.text()));
+    }
+    let consumed = head.len() as u64;
+    let mut rest = f.take(MAX_READ - consumed);
+    let (id, stored) = session.store_reader(&mut std::io::Cursor::new(head).chain(&mut rest))?;
+    let note = if stored >= MAX_READ {
+        format!(" (capped at {MAX_READ} bytes)")
     } else {
         String::new()
     };
@@ -235,8 +253,14 @@ fn edit_file(_session: &mut Session, args: &[u8]) -> Result<ToolRun> {
         )));
     }
     let out = text.replacen(&a.old, &a.new, 1);
-    let tmp = format!("{}.clarkode-tmp", a.path);
+    let tmp = format!("{}.clarkode-tmp.{}", a.path, std::process::id());
     std::fs::write(&tmp, out.as_bytes())?;
+    // rename would otherwise apply the creating umask (e.g. lose +x).
+    let perms = std::fs::metadata(&a.path)?.permissions();
+    if let Err(e) = std::fs::set_permissions(&tmp, perms) {
+        std::fs::remove_file(&tmp).ok();
+        return Err(e.into());
+    }
     if let Err(e) = std::fs::rename(&tmp, &a.path) {
         std::fs::remove_file(&tmp).ok();
         return Err(e.into());
@@ -342,6 +366,66 @@ mod tests {
         let r = dispatch(&mut s, "bash", b"{not json");
         assert!(!r.ok);
         assert!(r.text.starts_with("error: invalid bash arguments"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn read_file_handles_proc_files_and_keeps_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("proc");
+        let mut s = Session::open(&dir).unwrap();
+        let r = dispatch(&mut s, "read_file", br#"{"path":"/proc/self/status"}"#);
+        assert!(r.ok, "{}", r.text);
+        assert!(r.text.contains("Name:"), "{}", r.text);
+
+        let script = dir.join("run.sh");
+        std::fs::write(&script, "echo uno\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let e = dispatch(
+            &mut s,
+            "edit_file",
+            format!(
+                r#"{{"path":"{}","old":"uno","new":"dos"}}"#,
+                script.display()
+            )
+            .as_bytes(),
+        );
+        assert!(e.ok, "{}", e.text);
+        assert_eq!(
+            std::fs::metadata(&script).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn disk_bomb_is_cut_by_rlimit_fsize() {
+        let dir = tmpdir("fsize");
+        let mut s = Session::open(&dir).unwrap();
+        let r =
+            run_bash_limited(&mut s, br#"{"command":"yes | head -c 2000000"}"#, 64 * 1024).unwrap();
+        assert!(
+            r.text.len() < 200_000,
+            "output was capped: {}",
+            r.text.len()
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn background_grandchild_is_killed() {
+        let dir = tmpdir("orphan");
+        let marker = dir.join("marker");
+        let mut s = Session::open(&dir).unwrap();
+        let cmd = format!(
+            r#"{{"command":"(sleep 1; touch {}) & echo $!","timeout_s":5}}"#,
+            marker.display()
+        );
+        let r = run_bash_limited(&mut s, cmd.as_bytes(), MAX_FSIZE).unwrap();
+        assert!(r.text.contains("exit:"), "{}", r.text);
+        // If the group survived, the marker appears after one second.
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert!(!marker.exists(), "grandchild survived and ran its command");
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -17,7 +17,7 @@ mod tui;
 
 #[cfg(feature = "tls")]
 use std::io::BufReader;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 #[cfg(feature = "tls")]
 use std::path::Path;
 use std::path::PathBuf;
@@ -126,13 +126,38 @@ fn session_dir(name: Option<&str>) -> PathBuf {
 // ---------------------------------------------------------------------------
 // local-only mode: tools over JSONL stdin/stdout, no network
 
+const MAX_LOCAL_LINE: usize = 1 << 20;
+
 fn local_mode() -> Result<()> {
     transport::install()?;
     let mut session = Session::open(&session_dir(None))?;
     let stdin = std::io::stdin();
+    let mut reader = std::io::BufReader::new(stdin.lock());
     let mut out = std::io::stdout();
-    for line in stdin.lock().lines() {
-        let line = line?;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = (&mut reader)
+            .take((MAX_LOCAL_LINE + 1) as u64)
+            .read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() > MAX_LOCAL_LINE {
+            // Resync to the next newline instead of buffering an unbounded line.
+            if buf.last() != Some(&b'\n') {
+                let mut sink = Vec::new();
+                reader.read_until(b'\n', &mut sink)?;
+            }
+            writeln!(
+                out,
+                "{}",
+                serde_json::json!({"ok": false, "output": "error: request line too large"})
+            )?;
+            out.flush()?;
+            continue;
+        }
+        let line = String::from_utf8_lossy(&buf);
         if line.trim().is_empty() {
             continue;
         }
