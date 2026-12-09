@@ -777,7 +777,7 @@ pub fn parse_command(input: &str) -> Result<Command> {
     };
     let first = || rest.split_whitespace().next().map(str::to_string);
     Ok(match name {
-        "help" => Command::Help,
+        "help" | "start" => Command::Help,
         "model" => Command::Model(first()),
         "effort" => Command::Effort(first()),
         "status" => Command::Status,

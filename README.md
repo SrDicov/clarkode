@@ -84,7 +84,9 @@ clarkode bot discord      # lista explícita (CLARKODE_CHANNELS=telegram,discord
 ```
 
 Cada mensaje de un usuario permitido se ejecuta como un turno del agente y la
-respuesta se envía de vuelta al chat. Variables de Telegram:
+respuesta se envía de vuelta al chat. Un mensaje que empieza por `/` se despacha
+con el mismo parser que la TUI (`/help`, `/models`, `/plan`, `/session`,
+`/status`, `/clear`, `/exit`...); `/exit` detiene el bot. Variables de Telegram:
 
 | Variable | Efecto |
 |---|---|

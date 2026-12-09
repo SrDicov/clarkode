@@ -1299,12 +1299,13 @@ impl ModelInfo {
 #[cfg(feature = "tls")]
 fn fetch_models(base: &BaseUrl, api_key: &str) -> Result<Vec<ModelInfo>> {
     let mut stream = connect_stream_with(base, MODELS_TIMEOUT)?;
+    let auth = format!("Bearer {api_key}");
     transport::write_head(
         &mut stream,
         "GET",
         &base.host,
         &base.endpoint("/models"),
-        Some(api_key),
+        Some(&auth),
         None,
     )?;
     stream.flush()?;
@@ -1467,6 +1468,24 @@ fn bot_cmd(args: &[String]) -> Result<()> {
                 Err(e) => return Err(e),
             };
             for msg in inbound {
+                if let Some(cmd) = msg.text.trim().strip_prefix('/') {
+                    let mut out = String::new();
+                    let quit = match tui::parse_command(cmd) {
+                        Ok(cmd) => tui::execute_command(cmd, &mut agent, &mut |t| {
+                            out.push_str(t);
+                            out.push('\n');
+                        }),
+                        Err(e) => {
+                            out.push_str(&format!("· {e}"));
+                            false
+                        }
+                    };
+                    platform.send(msg.chat, out.trim_end())?;
+                    if quit {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 let mut reply = String::new();
                 let result = {
                     let mut sink = |ev: AgentEvent| {
