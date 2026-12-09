@@ -31,6 +31,8 @@ const HELP: &str = "\n/help  /model <flash|pro>  /effort <none|low|high|max>  /s
 const SCROLL_STEP: usize = 5;
 /// Bare Esc vs the start of a sequence: how long we wait for more bytes.
 const ESC_WAIT: Duration = Duration::from_millis(20);
+/// A partial escape that could still complete (CSI, mouse, paste): longer.
+const SEQUENCE_WAIT: Duration = Duration::from_millis(200);
 /// Minimum gap between streaming redraws.
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 /// Longest escape sequence we buffer before giving up and treating it as Esc.
@@ -796,9 +798,15 @@ impl Terminal {
     fn read_event(&mut self) -> io::Result<Event> {
         let mut buf = Vec::with_capacity(8);
         loop {
-            if buf.first() == Some(&0x1b) && buf.len() == 1 {
-                // Bare Esc vs the start of a sequence: wait briefly.
-                match transport::wait_fd(0, libc::POLLIN, ESC_WAIT) {
+            if input::could_extend(&buf) {
+                // Bare Esc vs the start of a sequence: wait briefly, but a
+                // plausible prefix (CSI, mouse, paste) gets a longer window.
+                let wait = if buf.len() == 1 {
+                    ESC_WAIT
+                } else {
+                    SEQUENCE_WAIT
+                };
+                match transport::wait_fd(0, libc::POLLIN, wait) {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                         return Ok(Event::Key(Key::Esc));

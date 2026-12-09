@@ -253,6 +253,15 @@ struct AskArgs {
     base_url: Option<String>,
 }
 
+/// Strict validation only applies to the stock DeepSeek endpoint.
+#[cfg(feature = "tls")]
+fn check_model_for(base: &BaseUrl, model: &str, has_images: bool) -> Result<()> {
+    if base.is_deepseek() {
+        check_model_switch(model, has_images)?;
+    }
+    Ok(())
+}
+
 /// Pure rule shared by the agent and the TUI dispatcher tests.
 #[cfg(feature = "tls")]
 fn check_model_switch(model: &str, has_images: bool) -> Result<()> {
@@ -674,7 +683,10 @@ impl Agent {
     }
 
     fn set_model(&mut self, model: &str) -> Result<()> {
-        check_model_switch(
+        // DeepSeek names are validated; other providers announce their own
+        // list through /models, so any name they accept is allowed.
+        check_model_for(
+            &self.base,
             model,
             self.session.messages.iter().any(|m| m.image.is_some()),
         )?;
@@ -1621,6 +1633,17 @@ mod tests {
                 "SYSTEM_PROMPT does not mention tool {name}"
             );
         }
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn model_validation_is_endpoint_scoped() {
+        let ds = parse_base_url("https://api.deepseek.com").unwrap();
+        assert!(check_model_for(&ds, MODEL_FLASH, false).is_ok());
+        assert!(check_model_for(&ds, "muse-ember-1.1-free", false).is_err());
+        assert!(check_model_for(&ds, MODEL_PRO, true).is_err());
+        let other = parse_base_url("http://127.0.0.1:8090/v1").unwrap();
+        assert!(check_model_for(&other, "muse-ember-1.1-free", true).is_ok());
     }
 
     #[cfg(feature = "tls")]

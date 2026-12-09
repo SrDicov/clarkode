@@ -76,6 +76,36 @@ pub fn paste_state(buf: &[u8]) -> PasteState {
     }
 }
 
+/// Can more bytes turn `buf` into a sequence we understand? Used to decide
+/// whether an incomplete escape deserves a longer wait instead of becoming
+/// a bare Esc (which would leak the rest of the sequence as text).
+pub fn could_extend(buf: &[u8]) -> bool {
+    if buf.first() != Some(&0x1b) {
+        return false;
+    }
+    if buf.len() == 1 {
+        return true;
+    }
+    match buf[1] {
+        b'[' => {}
+        b'O' => return buf.len() == 2,
+        _ => return false, // Alt+Enter and friends are complete
+    }
+    let body = &buf[2..];
+    if body.is_empty() {
+        return true;
+    }
+    if let Some(params) = body.strip_prefix(b"<") {
+        // SGR mouse: digits and semicolons, then M or m.
+        return params.iter().all(|b| b.is_ascii_digit() || *b == b';') && params.len() < 24;
+    }
+    if PASTE_START.starts_with(&buf[1..]) {
+        return true;
+    }
+    // Numeric CSI parameter list: the final byte may still be in flight.
+    body.iter().all(|b| b.is_ascii_digit() || *b == b';') && body.len() < 8
+}
+
 /// Parse one key from `input`. `None` means the sequence is incomplete.
 pub fn parse_key(input: &[u8]) -> Option<(Key, usize)> {
     let b = *input.first()?;
@@ -190,6 +220,19 @@ mod tests {
             Key::Char(c) => c,
             other => panic!("expected char, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn extension_guard_for_partial_sequences() {
+        assert!(could_extend(b"\x1b"), "bare Esc may start anything");
+        assert!(could_extend(b"\x1b["), "CSI start");
+        assert!(could_extend(b"\x1b[<0;4"), "partial mouse report");
+        assert!(could_extend(b"\x1b[200"), "partial paste marker");
+        assert!(could_extend(b"\x1b[13;2"), "partial CSI-u");
+        assert!(could_extend(b"\x1bO"), "SS3 start");
+        assert!(!could_extend(b"\x1b[A"), "complete sequence");
+        assert!(!could_extend(b"\x1b\r"), "Alt+Enter is complete");
+        assert!(!could_extend(b"a"));
     }
 
     #[test]
