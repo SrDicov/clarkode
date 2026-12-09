@@ -64,6 +64,42 @@ fn run_bash(session: &mut Session, args: &[u8]) -> Result<ToolRun> {
     run_bash_limited(session, args, MAX_FSIZE)
 }
 
+/// Wait for `child`, killing its whole group on timeout or cancel. Returns the
+/// status and whether it was killed.
+fn wait_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<(Option<std::process::ExitStatus>, bool)> {
+    let deadline = Instant::now() + timeout;
+    let mut killed = false;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break Some(st);
+        }
+        if crate::transport::cancelled() || Instant::now() >= deadline {
+            killed = true;
+            // ponytail: SIGTERM then SIGKILL after 200 ms; upgrade if a child
+            // needs graceful cleanup beyond that.
+            // SAFETY: kill(2) on the child's process group; the pid is alive here.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGTERM) };
+            std::thread::sleep(KILL_GRACE);
+            // SAFETY: same process group, still owned by the child handle.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            break child.try_wait()?;
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    };
+    // try_wait can still return None right after SIGKILL: reap to avoid zombies.
+    let status = match status {
+        Some(s) => Some(s),
+        None => child.wait().ok(),
+    };
+    // Grandchildren may outlive the shell (e.g. `sleep 30 &`): kill the group.
+    // SAFETY: kill(2) on the child's process group; ESRCH is harmless.
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    Ok((status, killed))
+}
+
 fn run_bash_limited(session: &mut Session, args: &[u8], fsize: u64) -> Result<ToolRun> {
     #[derive(Deserialize)]
     struct Args {
@@ -105,33 +141,7 @@ fn run_bash_limited(session: &mut Session, args: &[u8], fsize: u64) -> Result<To
     }
     let mut child = cmd.spawn()?;
     let timeout = Duration::from_secs(a.timeout_s.unwrap_or(DEFAULT_TIMEOUT_S).min(MAX_TIMEOUT_S));
-    let deadline = Instant::now() + timeout;
-    let mut killed = false;
-    let status = loop {
-        if let Some(st) = child.try_wait()? {
-            break Some(st);
-        }
-        if crate::transport::cancelled() || Instant::now() >= deadline {
-            killed = true;
-            // ponytail: SIGTERM then SIGKILL after 200 ms; upgrade if a child
-            // needs graceful cleanup beyond that.
-            // SAFETY: kill(2) on the child's process group; the pid is alive here.
-            unsafe { libc::kill(-(child.id() as i32), libc::SIGTERM) };
-            std::thread::sleep(KILL_GRACE);
-            // SAFETY: same process group, still owned by the child handle.
-            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-            break child.try_wait()?;
-        }
-        std::thread::sleep(POLL_INTERVAL);
-    };
-    // try_wait can still return None right after SIGKILL: reap to avoid zombies.
-    let status = match status {
-        Some(s) => Some(s),
-        None => child.wait().ok(),
-    };
-    // Grandchildren may outlive the shell (e.g. `sleep 30 &`): kill the group.
-    // SAFETY: kill(2) on the child's process group; ESRCH is harmless.
-    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    let (status, killed) = wait_with_timeout(&mut child, timeout)?;
     let mut head = format!(
         "exit: {}\n",
         status
