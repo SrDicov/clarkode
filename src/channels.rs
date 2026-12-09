@@ -4,7 +4,7 @@
 //! `main.rs` only knows `Channel`, so a new platform is a new module plus one
 //! registry entry, with no change to the loop.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -29,12 +29,13 @@ pub trait Channel {
 }
 
 /// Platforms this build can open, by config name. One match arm per adapter.
-pub const NAMES: &[&str] = &["telegram", "discord"];
+pub const NAMES: &[&str] = &["telegram", "discord", "whatsapp"];
 
 pub fn open(name: &str) -> Result<Box<dyn Channel>> {
     match name {
         "telegram" => Ok(Box::new(Telegram::from_env()?)),
         "discord" => Ok(Box::new(Discord::from_env()?)),
+        "whatsapp" => Ok(Box::new(WhatsApp::from_env()?)),
         other => Err(Error::Config(format!(
             "unknown channel {other}; this build knows: {}",
             NAMES.join(", ")
@@ -651,6 +652,287 @@ impl Channel for Discord {
     }
 }
 
+// ---------------------------------------------------------------------------
+// WhatsApp Cloud (official Graph API + inbound webhook)
+
+const WHATSAPP_API_BASE: &str = "https://graph.facebook.com";
+const WHATSAPP_GRAPH_VERSION: &str = "v21.0";
+/// Longest single request line or header we accept on the webhook.
+const MAX_HTTP_LINE: usize = 8 * 1024;
+/// How long one webhook wait blocks before yielding to the next channel.
+const WEBHOOK_WAIT: Duration = Duration::from_secs(5);
+
+pub struct WhatsApp {
+    listener: std::net::TcpListener,
+    api: UrlParts,
+    token: String,
+    verify_token: String,
+    phone_id: String,
+    allowed: Allowed,
+    path: String,
+}
+
+/// One HTTP request on the webhook: method, target and body length.
+fn read_request<R: BufRead>(r: &mut R) -> Result<Option<(String, String, usize)>> {
+    let mut line = Vec::new();
+    match transport::read_line_capped(r, &mut line, MAX_HTTP_LINE) {
+        Ok(()) => {}
+        // A client that closes without a line is not an error.
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let text = String::from_utf8_lossy(&line).into_owned();
+    let mut parts = text.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("").to_string();
+    let mut content_length = 0usize;
+    let mut total = line.len();
+    loop {
+        line.clear();
+        transport::read_line_capped(r, &mut line, MAX_HTTP_LINE)?;
+        total += line.len();
+        if total > MAX_API_BODY {
+            return Err(Error::Cap {
+                what: "http head",
+                limit: MAX_API_BODY,
+            });
+        }
+        if line == b"\r\n" || line == b"\n" {
+            break;
+        }
+        let text = String::from_utf8_lossy(&line).to_ascii_lowercase();
+        if let Some(v) = text.strip_prefix("content-length:") {
+            content_length = v.trim().parse().unwrap_or(0);
+        }
+    }
+    Ok(Some((method, target, content_length)))
+}
+
+fn parse_query(q: &str) -> std::collections::HashMap<String, String> {
+    q.split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (k.to_string(), url_decode(v)))
+        .collect()
+}
+
+fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' if i + 3 <= b.len() => {
+                match u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                    Ok(v) => out.push(v),
+                    Err(_) => out.push(b'%'),
+                }
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn respond(sock: &mut impl Write, status: u16, body: &str) -> Result<()> {
+    let reason = match status {
+        200 => "OK",
+        403 => "Forbidden",
+        404 => "Not Found",
+        _ => "Error",
+    };
+    write!(
+        sock,
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )?;
+    sock.flush()?;
+    Ok(())
+}
+
+/// Inbound text messages from a Meta webhook payload.
+fn parse_whatsapp(body: &[u8], allowed: &Allowed) -> Result<Vec<Inbound>> {
+    let v: serde_json::Value = serde_json::from_slice(body)?;
+    let mut out = Vec::new();
+    for entry in v["entry"].as_array().into_iter().flatten() {
+        for change in entry["changes"].as_array().into_iter().flatten() {
+            let value = &change["value"];
+            for m in value["messages"].as_array().into_iter().flatten() {
+                if m["type"].as_str() != Some("text") {
+                    continue;
+                }
+                let Some(from) = m["from"].as_str().and_then(|f| f.parse::<i64>().ok()) else {
+                    continue;
+                };
+                let text = m["text"]["body"].as_str().unwrap_or("");
+                if text.is_empty() {
+                    continue;
+                }
+                if allowed.permits(from) {
+                    out.push(Inbound {
+                        chat: from,
+                        text: text.to_string(),
+                    });
+                } else {
+                    eprintln!("clarkode: ignored message from user {from}");
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+impl WhatsApp {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        listener: std::net::TcpListener,
+        api: UrlParts,
+        token: String,
+        verify_token: String,
+        phone_id: String,
+        allowed: Allowed,
+        path: String,
+    ) -> WhatsApp {
+        WhatsApp {
+            listener,
+            api,
+            token,
+            verify_token,
+            phone_id,
+            allowed,
+            path,
+        }
+    }
+
+    pub fn from_env() -> Result<WhatsApp> {
+        let bind = std::env::var("WHATSAPP_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
+        let listener = std::net::TcpListener::bind(&bind)
+            .map_err(|e| Error::Config(format!("cannot bind webhook on {bind}: {e}")))?;
+        let api = crate::parse_url(
+            &std::env::var("WHATSAPP_API_BASE").unwrap_or_else(|_| WHATSAPP_API_BASE.to_string()),
+        )?;
+        let req = |name: &str| {
+            std::env::var(name).map_err(|_| Error::Config(format!("{name} is not set")))
+        };
+        let token = req("WHATSAPP_ACCESS_TOKEN")?;
+        let verify_token = req("WHATSAPP_VERIFY_TOKEN")?;
+        let phone_id = req("WHATSAPP_PHONE_ID")?;
+        let allowed = Allowed::parse(
+            std::env::var("WHATSAPP_ALLOWED_USERS").ok().as_deref(),
+            "WHATSAPP_ALLOWED_USERS",
+        )?;
+        let path = std::env::var("WHATSAPP_WEBHOOK_PATH").unwrap_or_else(|_| "/webhook".into());
+        Ok(WhatsApp::new(
+            listener,
+            api,
+            token,
+            verify_token,
+            phone_id,
+            allowed,
+            path,
+        ))
+    }
+
+    fn handle(
+        &mut self,
+        reader: &mut BufReader<std::net::TcpStream>,
+        sock: &mut std::net::TcpStream,
+    ) -> Result<Vec<Inbound>> {
+        let Some((method, target, len)) = read_request(reader)? else {
+            return Ok(Vec::new());
+        };
+        let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+        if path != self.path {
+            respond(sock, 404, "not found")?;
+            return Ok(Vec::new());
+        }
+        match method.as_str() {
+            "GET" => {
+                // Meta's subscription check: echo the challenge if the token matches.
+                let q = parse_query(query);
+                if q.get("hub.mode").map(String::as_str) == Some("subscribe")
+                    && q.get("hub.verify_token").map(String::as_str) == Some(&self.verify_token)
+                {
+                    respond(
+                        sock,
+                        200,
+                        q.get("hub.challenge").map(String::as_str).unwrap_or(""),
+                    )?;
+                } else {
+                    respond(sock, 403, "forbidden")?;
+                }
+                Ok(Vec::new())
+            }
+            "POST" => {
+                if len > MAX_API_BODY {
+                    respond(sock, 413, "too large")?;
+                    return Err(Error::Cap {
+                        what: "webhook body",
+                        limit: MAX_API_BODY,
+                    });
+                }
+                let mut body = vec![0u8; len];
+                reader.read_exact(&mut body)?;
+                let inbound = parse_whatsapp(&body, &self.allowed)?;
+                // Meta retries unless the webhook is acknowledged first.
+                respond(sock, 200, "ok")?;
+                Ok(inbound)
+            }
+            _ => {
+                respond(sock, 404, "not found")?;
+                Ok(Vec::new())
+            }
+        }
+    }
+}
+
+impl Channel for WhatsApp {
+    fn poll(&mut self) -> Result<Vec<Inbound>> {
+        use std::os::fd::AsRawFd;
+        match transport::wait_fd(self.listener.as_raw_fd(), libc::POLLIN, WEBHOOK_WAIT) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        }
+        let (mut sock, _) = self.listener.accept()?;
+        sock.set_read_timeout(Some(IO_TIMEOUT))?;
+        sock.set_write_timeout(Some(IO_TIMEOUT))?;
+        let mut reader = BufReader::new(sock.try_clone()?);
+        self.handle(&mut reader, &mut sock)
+    }
+
+    fn send(&mut self, chat: i64, text: &str) -> Result<()> {
+        let path = format!(
+            "{}/{}/{}/messages",
+            self.api.prefix, WHATSAPP_GRAPH_VERSION, self.phone_id
+        );
+        let body = serde_json::json!({
+            "messaging_product": "whatsapp",
+            "to": chat.to_string(),
+            "type": "text",
+            "text": { "body": text }
+        })
+        .to_string();
+        let auth = format!("Bearer {}", self.token);
+        let (status, resp) =
+            http_request(&self.api, "POST", &path, Some(&auth), Some(body.as_bytes()))?;
+        if status != 200 {
+            return Err(Error::Http {
+                status,
+                body: String::from_utf8_lossy(&resp).into_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -919,12 +1201,150 @@ mod tests {
     }
 
     #[test]
+    fn whatsapp_payload_parses_text_and_filters() {
+        let body = br#"{"object":"whatsapp_business_account","entry":[{"id":"1","changes":[{"field":"messages","value":{
+            "messaging_product":"whatsapp","metadata":{"phone_number_id":"2"},
+            "contacts":[{"wa_id":"555"}],
+            "messages":[
+                {"from":"555","id":"a","type":"text","text":{"body":"hola"}},
+                {"from":"999","id":"b","type":"text","text":{"body":"intruso"}},
+                {"from":"555","id":"c","type":"image","image":{"id":"x"}},
+                {"from":"555","id":"d","type":"text","text":{"body":""}}
+            ]}}]}]}"#;
+        let got = parse_whatsapp(body, &Allowed::Users(vec![555])).unwrap();
+        assert_eq!(got.len(), 1, "one allowed non-empty text");
+        assert_eq!(got[0].chat, 555);
+        assert_eq!(got[0].text, "hola");
+        // Status callbacks carry no messages and must be ignored quietly.
+        let status =
+            br#"{"entry":[{"changes":[{"value":{"statuses":[{"id":"x","status":"read"}]}}]}]}"#;
+        assert!(parse_whatsapp(status, &Allowed::Anyone).unwrap().is_empty());
+    }
+
+    #[test]
+    fn query_keys_are_decoded() {
+        let q = parse_query("hub.mode=subscribe&hub.verify_token=a%20b+c&hub.challenge=42");
+        assert_eq!(q["hub.mode"], "subscribe");
+        assert_eq!(q["hub.verify_token"], "a b c");
+        assert_eq!(q["hub.challenge"], "42");
+        assert_eq!(url_decode("100%"), "100%", "a stray percent is literal");
+    }
+
+    #[test]
+    fn webhook_verifies_delivers_and_rejects() {
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let api = crate::parse_url("http://127.0.0.1:1").unwrap();
+        let mut wa = WhatsApp::new(
+            listener,
+            api,
+            "T".into(),
+            "VERIFY".into(),
+            "11".into(),
+            Allowed::Users(vec![555]),
+            "/webhook".into(),
+        );
+        let client = |req: String| {
+            std::thread::spawn(move || {
+                use std::io::Read as _;
+                let mut s = TcpStream::connect(addr).unwrap();
+                s.write_all(req.as_bytes()).unwrap();
+                let mut resp = Vec::new();
+                s.read_to_end(&mut resp).unwrap();
+                String::from_utf8_lossy(&resp).into_owned()
+            })
+        };
+
+        let h = client(
+            "GET /webhook?hub.mode=subscribe&hub.verify_token=VERIFY&hub.challenge=1234 HTTP/1.1\r\nHost: x\r\n\r\n".into(),
+        );
+        assert!(wa.poll().unwrap().is_empty());
+        let resp = h.join().unwrap();
+        assert!(resp.contains("200 OK") && resp.ends_with("1234"), "{resp}");
+
+        let h = client(
+            "GET /webhook?hub.mode=subscribe&hub.verify_token=WRONG&hub.challenge=1 HTTP/1.1\r\nHost: x\r\n\r\n".into(),
+        );
+        wa.poll().unwrap();
+        assert!(h.join().unwrap().contains("403"));
+
+        let body = r#"{"entry":[{"changes":[{"value":{"messages":[{"from":"555","type":"text","text":{"body":"hola"}}]}}]}]}"#;
+        let h = client(format!(
+            "POST /webhook HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ));
+        let got = wa.poll().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].text, "hola");
+        assert!(h.join().unwrap().contains("200 OK"));
+
+        let h = client("GET /nope HTTP/1.1\r\nHost: x\r\n\r\n".into());
+        wa.poll().unwrap();
+        assert!(h.join().unwrap().contains("404"));
+    }
+
+    #[test]
+    fn whatsapp_send_uses_graph_api() {
+        use std::io::Read as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut b = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut b).unwrap();
+                req.extend_from_slice(&b[..n]);
+                let text = String::from_utf8_lossy(&req);
+                if let Some(i) = text.find("\r\n\r\n") {
+                    let len = text
+                        .split("Content-Length: ")
+                        .nth(1)
+                        .and_then(|r| r.split('\r').next())
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if req.len() >= i + 4 + len {
+                        break;
+                    }
+                }
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+            sock.flush().unwrap();
+            String::from_utf8_lossy(&req).into_owned()
+        });
+        let webhook = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = crate::parse_url(&format!("http://127.0.0.1:{}", addr.port())).unwrap();
+        let mut wa = WhatsApp::new(
+            webhook,
+            api,
+            "TOKEN".into(),
+            "V".into(),
+            "11".into(),
+            Allowed::Anyone,
+            "/webhook".into(),
+        );
+        wa.send(555, "hola").unwrap();
+        let req = server.join().unwrap();
+        assert!(req.starts_with("POST /v21.0/11/messages "), "{req}");
+        assert!(req.contains("Authorization: Bearer TOKEN"), "{req}");
+        let body = req.split("\r\n\r\n").nth(1).unwrap();
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["to"], "555");
+        assert_eq!(v["text"]["body"], "hola");
+    }
+
+    #[test]
     fn registry_rejects_unknown_platforms() {
         match open("myspace") {
             Err(Error::Config(m)) => assert!(m.contains("telegram"), "{m}"),
             Err(e) => panic!("expected config error, got {e}"),
             Ok(_) => panic!("expected config error, got a channel"),
         }
-        assert_eq!(NAMES, ["telegram", "discord"]);
+        assert_eq!(NAMES, ["telegram", "discord", "whatsapp"]);
     }
 }

@@ -205,7 +205,11 @@ const MAX_HEAD: usize = 64 * 1024;
 #[cfg(feature = "tls")]
 /// Read one line, refusing to buffer more than `max` bytes. `read_until`
 /// would grow the whole line first, so the cap has to be applied per fill.
-fn read_line_capped<R: BufRead>(r: &mut R, out: &mut Vec<u8>, max: usize) -> io::Result<()> {
+pub(crate) fn read_line_capped<R: BufRead>(
+    r: &mut R,
+    out: &mut Vec<u8>,
+    max: usize,
+) -> io::Result<()> {
     loop {
         let buf = r.fill_buf()?;
         if buf.is_empty() {

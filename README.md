@@ -107,6 +107,23 @@ transporte, sin dependencias) para recibir y la REST para enviar con
 `Authorization: Bot <token>`. `MESSAGE_CONTENT` es un intent privilegiado: hay
 que activarlo en el Developer Portal o los mensajes de guild llegan vacíos.
 
+Variables de WhatsApp Cloud:
+
+| Variable | Efecto |
+|---|---|
+| `WHATSAPP_ACCESS_TOKEN` | Obligatoria (Meta). |
+| `WHATSAPP_VERIFY_TOKEN` | Obligatoria: el secreto que configuras en el webhook de Meta. |
+| `WHATSAPP_PHONE_ID` | Obligatoria: id del número emisor. |
+| `WHATSAPP_ALLOWED_USERS` | Obligatoria: números separados por coma, o `*`. |
+| `WHATSAPP_BIND` | Default `127.0.0.1:8080` para el webhook entrante. |
+| `WHATSAPP_WEBHOOK_PATH` | Default `/webhook`. |
+| `WHATSAPP_API_BASE` | Default `https://graph.facebook.com` (Graph API). |
+
+WhatsApp Cloud recibe por webhook HTTP (servidor mínimo con `poll(2)`: GET de
+verificación con `hub.challenge` y POST de mensajes) y responde por la Graph API
+oficial. Meta exige HTTPS público: pon el `WHATSAPP_BIND` detrás de un proxy
+inverso con TLS y registra esa URL en el panel de Meta.
+
 **El allowlist es la frontera de seguridad**: un usuario permitido tiene el
 mismo acceso que el dueño del proceso, `bash` incluido. El modelo y el endpoint
 se configuran con las mismas variables que `ask` (`DEEPSEEK_*`).
@@ -116,9 +133,9 @@ plataforma y un registro (`NAMES` + un `match` en `open()`). Añadir otra
 plataforma es un módulo nuevo y una entrada en el registro; el bucle de
 `main.rs` no cambia.
 
-Cortes declarados: WhatsApp Cloud (necesita un servidor de webhooks HTTPS
-entrante) no está implementado; el registro y el trait ya lo admiten. Adjuntos
-(voz, imágenes) tampoco: solo texto.
+Cortes declarados: adjuntos (voz, imágenes) en cualquier plataforma: solo
+texto. Los tres adaptadores existen (telegram, discord, whatsapp); un canal
+nuevo es un módulo más una entrada en `NAMES`/`open()`.
 
 ## Arquitectura
 
