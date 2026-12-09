@@ -130,10 +130,21 @@ const MAX_LOCAL_LINE: usize = 1 << 20;
 
 fn local_mode() -> Result<()> {
     transport::install()?;
-    let mut session = Session::open(&session_dir(None))?;
     let stdin = std::io::stdin();
-    let mut reader = std::io::BufReader::new(stdin.lock());
     let mut out = std::io::stdout();
+    run_local(
+        std::io::BufReader::new(stdin.lock()),
+        &mut out,
+        &session_dir(None),
+    )
+}
+
+fn run_local<R: BufRead, W: Write>(
+    mut reader: R,
+    out: &mut W,
+    dir: &std::path::Path,
+) -> Result<()> {
+    let mut session = Session::open(dir)?;
     let mut buf = Vec::new();
     loop {
         buf.clear();
@@ -467,13 +478,7 @@ impl Agent {
     }
 
     fn compact(&mut self) -> Result<usize> {
-        let Some(keep) = self
-            .session
-            .messages
-            .iter()
-            .rposition(|m| m.role == Role::User)
-            .map(|i| self.session.messages[i].seq)
-        else {
+        let Some(keep) = core::turn_boundary(&self.session.messages) else {
             return Ok(0);
         };
         self.session.compact(keep)
@@ -969,6 +974,52 @@ mod tests {
         assert_eq!(b.port, 8443);
         assert_eq!(b.path, "/prefix/v1/chat/completions");
         assert!(parse_base_url("http://example.com").is_err());
+    }
+
+    #[test]
+    fn local_mode_handles_hostile_jsonl() {
+        let dir = std::env::temp_dir().join(format!("clarkode-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut input = Vec::new();
+        input.extend_from_slice(b"not json\n");
+        let giant = vec![b'x'; MAX_LOCAL_LINE + 10];
+        input.extend_from_slice(&giant);
+        input.push(b'\n');
+        input.extend_from_slice(br#"{"tool":"bash","args":{"command":"printf hi"}}"#);
+        input.push(b'\n');
+        input.extend_from_slice(br#"{"tool":"nope","args":{}}"#);
+        input.push(b'\n');
+        // last line: no trailing newline
+        input.extend_from_slice(br#"{"tool":"bash","args":{"command":"printf tail"}}"#);
+        let mut out = Vec::new();
+        run_local(std::io::BufReader::new(&input[..]), &mut out, &dir).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 5, "{text}");
+        assert!(lines[0].contains("invalid request"));
+        assert!(lines[1].contains("too large"));
+        assert!(lines[2].contains("hi"), "{}", lines[2]);
+        assert!(lines[3].contains("unknown tool"), "{}", lines[3]);
+        assert!(
+            lines[4].contains("tail"),
+            "EOF without newline is processed: {}",
+            lines[4]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn zero_byte_image_request_is_consistent() {
+        let path = std::env::temp_dir().join(format!("clarkode-empty-{}.png", std::process::id()));
+        std::fs::write(&path, b"").unwrap();
+        let msgs = [user_message("x", Some(&path), MODEL_FLASH).unwrap()];
+        let want = deepseek::request_len(b"{}", &msgs, b"[]", MODEL_FLASH, Effort::None);
+        let mut out = Vec::new();
+        deepseek::write_request(&mut out, b"{}", &msgs, b"[]", MODEL_FLASH, Effort::None).unwrap();
+        assert_eq!(out.len() as u64, want);
+        assert!(String::from_utf8(out).unwrap().contains(";base64,\""));
+        std::fs::remove_file(&path).ok();
     }
 
     #[cfg(feature = "tls")]

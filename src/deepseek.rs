@@ -840,6 +840,45 @@ mod tests {
     }
 
     #[test]
+    fn image_streaming_matches_whole_encode_at_edge_sizes() {
+        for len in [0usize, 1, 2, 3, 6144, 6145] {
+            let path =
+                std::env::temp_dir().join(format!("clarkode-img-{len}-{}", std::process::id()));
+            let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            std::fs::write(&path, &bytes).unwrap();
+            let img = ImageRef {
+                path: path.clone(),
+                size: len as u64,
+                mime: "image/png".into(),
+            };
+            let mut out = Vec::new();
+            write_image_data(&mut out, &img).unwrap();
+            let mut want = Vec::new();
+            base64_encode_into(&bytes, &mut want);
+            assert_eq!(out, want, "len {len}");
+            assert_eq!(out.len() as u64, base64_len(len as u64));
+            std::fs::remove_file(&path).ok();
+        }
+    }
+
+    #[test]
+    fn image_streaming_detects_size_change() {
+        let path = std::env::temp_dir().join(format!("clarkode-img-chg-{}", std::process::id()));
+        std::fs::write(&path, b"0123456789").unwrap();
+        let img = ImageRef {
+            path: path.clone(),
+            size: 11,
+            mime: "image/png".into(),
+        };
+        let mut out = Vec::new();
+        match write_image_data(&mut out, &img) {
+            Err(Error::Tool(m)) => assert!(m.contains("changed size"), "{m}"),
+            other => panic!("expected size mismatch, got {other:?}"),
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
     fn base64_vectors() {
         let cases: &[(&[u8], &str)] = &[
             (b"", ""),

@@ -995,6 +995,50 @@ mod tests {
     }
 
     #[test]
+    fn panic_hook_restores_terminal_on_real_panic() {
+        // SAFETY: plain POSIX pty setup on fds owned by this test.
+        let (master, slave) = unsafe {
+            let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(master >= 0);
+            assert_eq!(libc::grantpt(master), 0);
+            assert_eq!(libc::unlockpt(master), 0);
+            let name = libc::ptsname(master);
+            assert!(!name.is_null());
+            let slave = libc::open(name, libc::O_RDWR | libc::O_NOCTTY);
+            assert!(slave >= 0);
+            (master, slave)
+        };
+        let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(slave, &mut orig) }, 0);
+        *ORIG_TERMIOS.lock().unwrap() = Some(orig);
+        let mut raw = orig;
+        raw.c_lflag &= !libc::ECHO;
+        assert_eq!(unsafe { libc::tcsetattr(slave, libc::TCSANOW, &raw) }, 0);
+
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |_| restore_terminal_fds(slave, slave)));
+        let result = std::panic::catch_unwind(|| panic!("boom"));
+        std::panic::set_hook(prev);
+        assert!(result.is_err(), "the panic must propagate");
+
+        let mut now: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(slave, &mut now) }, 0);
+        assert_eq!(
+            now.c_lflag & libc::ECHO,
+            orig.c_lflag & libc::ECHO,
+            "hook restored termios"
+        );
+        let mut buf = [0u8; 64];
+        let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        assert!(n > 0);
+        assert!(buf[..n as usize].starts_with(b"\x1b[?1049l\x1b[?25h"));
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+    }
+
+    #[test]
     fn fuzz_key_parsing_never_panics() {
         let mut st = 0x9e37_79b9_7f4a_7c15;
         for _ in 0..5000 {

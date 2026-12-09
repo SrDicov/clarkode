@@ -591,6 +591,35 @@ mod tests {
     }
 
     #[test]
+    fn undo_until_empty() {
+        let dir = tmpdir("undoall");
+        let mut s = Session::open(&dir).unwrap();
+        s.append(msg(Role::User, b"a")).unwrap();
+        s.append(msg(Role::Assistant, b"b")).unwrap();
+        s.append(msg(Role::User, b"c")).unwrap();
+        assert_eq!(s.undo_last_turn().unwrap(), 1);
+        assert_eq!(s.undo_last_turn().unwrap(), 2);
+        assert!(s.messages.is_empty());
+        assert_eq!(s.undo_last_turn().unwrap(), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn history_recovers_after_compact() {
+        let dir = tmpdir("recover");
+        let mut s = Session::open(&dir).unwrap();
+        s.set_history_limit(10);
+        s.append(msg(Role::User, b"12345")).unwrap();
+        s.append(msg(Role::User, b"67890")).unwrap();
+        assert!(s.append(msg(Role::User, b"x")).is_err(), "cap hit");
+        let keep = s.messages.last().unwrap().seq;
+        assert_eq!(s.compact(keep).unwrap(), 1);
+        s.append(msg(Role::User, b"abc")).unwrap();
+        assert_eq!(s.history_bytes(), 8);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn history_cap_rejects_growth() {
         let dir = tmpdir("histcap");
         let mut s = Session::open(&dir).unwrap();

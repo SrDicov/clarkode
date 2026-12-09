@@ -205,6 +205,15 @@ pub fn retry_decision(
     ))
 }
 
+/// Sequence of the last user message: the only safe compaction boundary.
+/// Tool calls and their results always live inside one user turn.
+pub fn turn_boundary(messages: &[StoredMessage]) -> Option<u32> {
+    messages
+        .iter()
+        .rposition(|m| m.role == Role::User)
+        .map(|i| messages[i].seq)
+}
+
 /// Escape `s` as a JSON string (with quotes) into `out`.
 pub fn json_escape_into(s: &str, out: &mut Vec<u8>) {
     out.push(b'"');
@@ -261,6 +270,28 @@ mod tests {
             assert_eq!(back, case, "escaped {buf:?}");
         }
     }
+    #[test]
+    fn turn_boundary_never_splits_tool_pairs() {
+        let m = |seq, role| StoredMessage::simple(seq, role, Box::from(&b""[..]));
+        // turn 1 complete, then the current turn: user -> assistant(tool) -> tool
+        let msgs = vec![
+            m(1, Role::User),
+            m(2, Role::Assistant),
+            m(3, Role::Tool),
+            m(4, Role::User),
+            m(5, Role::Assistant),
+            m(6, Role::Tool),
+        ];
+        let keep = turn_boundary(&msgs).unwrap();
+        assert_eq!(keep, 4);
+        let tail: Vec<_> = msgs.iter().filter(|x| x.seq >= keep).collect();
+        assert_eq!(tail[0].role, Role::User, "suffix starts at a user message");
+        let calls = tail.iter().filter(|x| x.role == Role::Assistant).count();
+        let results = tail.iter().filter(|x| x.role == Role::Tool).count();
+        assert_eq!(calls, results, "no orphan tool call or result");
+        assert_eq!(turn_boundary(&[]), None);
+    }
+
     #[test]
     fn retry_policy() {
         use Retry::*;

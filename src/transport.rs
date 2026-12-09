@@ -579,6 +579,90 @@ mod tests {
     }
 
     #[test]
+    fn wait_fd_hup_returns_without_spinning() {
+        let mut fds = [0i32; 2];
+        // SAFETY: socketpair fills fds on success; both ends are owned here.
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: closing the peer end we own.
+        unsafe { libc::close(fds[1]) };
+        let start = std::time::Instant::now();
+        wait_fd(fds[0], libc::POLLIN, Duration::from_secs(2)).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "HUP returns promptly, no spin: {:?}",
+            start.elapsed()
+        );
+        let mut b = [0u8; 8];
+        // SAFETY: valid fd and buffer.
+        let n = unsafe { libc::read(fds[0], b.as_mut_ptr() as *mut libc::c_void, b.len()) };
+        assert_eq!(n, 0, "HUP reads as EOF");
+        // SAFETY: closing our end once.
+        unsafe { libc::close(fds[0]) };
+    }
+
+    #[test]
+    fn wait_fd_waits_for_writability_then_write_succeeds() {
+        let mut fds = [0i32; 2];
+        // SAFETY: socketpair fills fds on success; both ends are owned here.
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: fcntl on our own fd.
+        unsafe { libc::fcntl(fds[0], libc::F_SETFL, libc::O_NONBLOCK) };
+        let big = vec![0u8; 64 * 1024];
+        let mut filled = false;
+        for _ in 0..10_000 {
+            // SAFETY: valid fd and buffer.
+            let n = unsafe { libc::write(fds[0], big.as_ptr() as *const libc::c_void, big.len()) };
+            if n < 0 {
+                assert_eq!(
+                    std::io::Error::last_os_error().kind(),
+                    io::ErrorKind::WouldBlock,
+                    "only WouldBlock can stop the fill"
+                );
+                filled = true;
+                break;
+            }
+        }
+        assert!(filled, "send buffer filled -> WouldBlock observed");
+        let peer = fds[1];
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let mut b = vec![0u8; 1 << 20];
+            // SAFETY: peer fd lives until join; buffer is valid.
+            unsafe { libc::read(peer, b.as_mut_ptr() as *mut libc::c_void, b.len()) }
+        });
+        let start = std::time::Instant::now();
+        wait_fd(fds[0], libc::POLLOUT, Duration::from_secs(2)).unwrap();
+        assert!(
+            start.elapsed() >= Duration::from_millis(50),
+            "POLLOUT waited for the peer to drain: {:?}",
+            start.elapsed()
+        );
+        let mut wrote = false;
+        for _ in 0..100 {
+            // SAFETY: valid fd and buffer.
+            let n = unsafe { libc::write(fds[0], big.as_ptr() as *const libc::c_void, 1) };
+            if n == 1 {
+                wrote = true;
+                break;
+            }
+            wait_fd(fds[0], libc::POLLOUT, Duration::from_secs(2)).unwrap();
+        }
+        assert!(wrote, "write succeeds after POLLOUT");
+        reader.join().unwrap();
+        // SAFETY: closing both ends once.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
+
+    #[test]
     fn fuzz_http_never_panics() {
         let mut st = 0x1234_5678_9abc_def1;
         for _ in 0..5000 {

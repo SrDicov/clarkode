@@ -1,5 +1,21 @@
 # Release notes
 
+## v1.0.2
+
+Segunda pasada de auditoría adversarial: solo calidad y seguridad, sin features nuevas ni dependencias.
+
+- `bash`: `RLIMIT_FSIZE` de 64 MiB en `pre_exec` (una bomba de disco no llena el VPS) y `killpg` final para nietos en segundo plano.
+- `read_file`: siempre acotado con `Read::take`; ya no confía en `metadata().len()` (funciona con `/proc`, ficheros que crecen) y rechaza `/dev/zero`, FIFOs y directorios.
+- `edit_file`: conserva permisos (`+x`) y usa un temporal único por PID.
+- SSE: descarta BOM UTF-8 inicial.
+- `local`: tope de 1 MiB por línea con resync a la siguiente.
+- Fuzz determinista (PRNG fijo, 5.000 iteraciones): SSE, teclas, HTTP head/chunked, líneas del log y wrapping de la TUI.
+- HTTP: extensión de chunk, EOF a mitad de chunk, overflow de tamaño, `Retry-After` capado a 60 s.
+- Tests nuevos: socketpair real para `POLLHUP` y `WouldBlock`→`POLLOUT`, hook de pánico sobre pty real, frontera de turno, imagen de 0 B y 6 KiB+1, `/undo` hasta vaciar, recuperación tras el techo de 16 MiB, JSONL hostil en modo local.
+- Verificado en el VPS (Alpine, 93 MiB visibles): turno live con tool, Max RSS 1.636 KiB, 0 fallos de página mayores.
+
+Cortes que siguen: aarch64 no verificado (target no instalado), MCP echo fuera, TUI interactiva por SSH pendiente. Ver README.
+
 ## v1.0.1
 
 Patch sobre `v1.0.0` (tag recreado antes de publicarse para que `--version` diga 1.0.1) (que queda intacto). Sin features de producto ni dependencias nuevas.
