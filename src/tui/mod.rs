@@ -27,7 +27,7 @@ const MAX_DISPLAY_LINES: usize = 4000;
 /// Prompts kept for Up/Down; older ones are dropped.
 const MAX_HISTORY: usize = 1000;
 
-const HELP: &str = "\n/help  /model <flash|pro>  /effort <none|low|high|max>  /status\n/plan [on|off|toggle]  /session [list|<nombre>|new <nombre>|rm <nombre>]  /rename [<viejo>] <nuevo>  /models  /img <ruta>\n/undo  /compact  /clear  /exit\natajos: Enter envía · Ctrl-C cancela · PgUp/PgDn scroll · ↑/↓ historial · Ctrl-U/W borra · Ctrl-D sale";
+const HELP: &str = "\n/help  /model <flash|pro>  /effort <none|low|high|max>  /status\n/plan [on|off|toggle]  /session [list|<nombre>|new <nombre>|rm <nombre>]  /rename [<viejo>] <nuevo>  /models  /img <ruta>\n/init  /learn <texto>  /goal [texto|off]  /permissions\n/undo  /compact  /clear  /exit\natajos: Enter envía · Ctrl-C cancela · PgUp/PgDn scroll · ↑/↓ historial · Ctrl-U/W borra · Ctrl-D sale";
 const SCROLL_STEP: usize = 5;
 /// Bare Esc vs the start of a sequence: how long we wait for more bytes.
 const ESC_WAIT: Duration = Duration::from_millis(20);
@@ -878,6 +878,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("rename", "renombra la sesión actual o <viejo> <nuevo>"),
     ("models", "modelos que anuncia el endpoint"),
     ("img", "preview de una imagen"),
+    ("init", "crea .clarkode/config.json y AGENTS.md si faltan"),
+    ("learn", "añade una nota a AGENTS.md"),
+    ("goal", "objetivo: /goal [texto|off]"),
+    ("permissions", "perfil y permisos vigentes"),
     ("status", "estado de la sesión"),
     ("undo", "deshace el último turno"),
     ("compact", "compacta la historia"),
@@ -900,6 +904,10 @@ pub enum Command {
     Compact,
     Clear,
     Exit,
+    Init,
+    Learn(Option<String>),
+    Goal(Option<String>),
+    Permissions,
 }
 
 /// Pure parser: no I/O, no agent. Input is the text after the leading '/'.
@@ -936,6 +944,18 @@ pub fn parse_command(input: &str) -> Result<Command> {
         } else {
             Some(rest.to_string())
         }),
+        "init" => Command::Init,
+        "permissions" => Command::Permissions,
+        "learn" => Command::Learn(if rest.is_empty() {
+            None
+        } else {
+            Some(rest.to_string())
+        }),
+        "goal" => Command::Goal(if rest.is_empty() {
+            None
+        } else {
+            Some(rest.to_string())
+        }),
         "undo" => Command::Undo,
         "compact" => Command::Compact,
         "clear" => Command::Clear,
@@ -967,6 +987,11 @@ pub trait CommandHost {
     fn clear(&mut self) -> Result<String>;
     fn compact(&mut self) -> Result<usize>;
     fn undo(&mut self) -> Result<usize>;
+    fn init_project(&mut self) -> Result<String>;
+    fn learn(&mut self, fact: &str) -> Result<String>;
+    fn goal_text(&self) -> String;
+    fn set_goal(&mut self, goal: Option<&str>) -> Result<String>;
+    fn permissions_report(&self) -> String;
 }
 
 impl CommandHost for Agent {
@@ -1020,6 +1045,21 @@ impl CommandHost for Agent {
     }
     fn undo(&mut self) -> Result<usize> {
         Agent::undo(self)
+    }
+    fn init_project(&mut self) -> Result<String> {
+        Agent::init_project(self)
+    }
+    fn learn(&mut self, fact: &str) -> Result<String> {
+        Agent::learn(self, fact)
+    }
+    fn goal_text(&self) -> String {
+        Agent::goal_text(self)
+    }
+    fn set_goal(&mut self, goal: Option<&str>) -> Result<String> {
+        Agent::set_goal(self, goal)
+    }
+    fn permissions_report(&self) -> String {
+        Agent::permissions_report(self)
     }
 }
 
@@ -1097,6 +1137,19 @@ pub fn execute_command(
             0 => "nada que deshacer".to_string(),
             n => format!("deshecho el último turno: {n} mensajes eliminados"),
         }),
+        Command::Init => host.init_project(),
+        Command::Permissions => Ok(host.permissions_report()),
+        Command::Learn(None) => Err(Error::Config("uso: /learn <texto>".into())),
+        Command::Learn(Some(fact)) => host.learn(&fact),
+        Command::Goal(None) => Ok(host.goal_text()),
+        Command::Goal(Some(g)) => {
+            let g = g.trim();
+            if g == "off" || g == "clear" || g == "none" {
+                host.set_goal(None)
+            } else {
+                host.set_goal(Some(g))
+            }
+        }
         Command::Exit => return true,
     };
     match outcome {
@@ -1831,6 +1884,27 @@ mod tests {
         fn undo(&mut self) -> Result<usize> {
             Ok(3)
         }
+        fn init_project(&mut self) -> Result<String> {
+            Ok("init: fake".into())
+        }
+        fn learn(&mut self, fact: &str) -> Result<String> {
+            if fact.trim().is_empty() {
+                return Err(Error::Config("uso: /learn <texto>".into()));
+            }
+            Ok(format!("aprendido en AGENTS.md: {fact}"))
+        }
+        fn goal_text(&self) -> String {
+            "sin objetivo (fake)".into()
+        }
+        fn set_goal(&mut self, goal: Option<&str>) -> Result<String> {
+            Ok(match goal {
+                Some(g) => format!("goal: {g} (fake)"),
+                None => "goal eliminado (fake)".into(),
+            })
+        }
+        fn permissions_report(&self) -> String {
+            "perfil: default\npermisos: (fake)".into()
+        }
     }
 
     fn run_cmd(input: &str, host: &mut Fake) -> (bool, String) {
@@ -1876,6 +1950,18 @@ mod tests {
             parse_command("rename vieja nueva").unwrap(),
             Command::Rename(Some("vieja nueva".into()))
         );
+        assert_eq!(parse_command("init").unwrap(), Command::Init);
+        assert_eq!(
+            parse_command("learn usar tabs").unwrap(),
+            Command::Learn(Some("usar tabs".into()))
+        );
+        assert_eq!(parse_command("learn").unwrap(), Command::Learn(None));
+        assert_eq!(parse_command("goal").unwrap(), Command::Goal(None));
+        assert_eq!(
+            parse_command("goal terminar Fase 1").unwrap(),
+            Command::Goal(Some("terminar Fase 1".into()))
+        );
+        assert_eq!(parse_command("permissions").unwrap(), Command::Permissions);
         assert_eq!(parse_command("undo").unwrap(), Command::Undo);
         assert_eq!(parse_command("compact").unwrap(), Command::Compact);
         assert_eq!(parse_command("clear").unwrap(), Command::Clear);
@@ -1939,6 +2025,20 @@ mod tests {
         assert!(out.contains("uso: /session rm"), "{out}");
         let (_, out) = run_cmd("rename activa x", &mut host);
         assert!(out.contains("renombrada a x"), "{out}");
+        let (_, out) = run_cmd("init", &mut host);
+        assert!(out.contains("init: fake"), "{out}");
+        let (_, out) = run_cmd("permissions", &mut host);
+        assert!(out.contains("perfil: default"), "{out}");
+        let (_, out) = run_cmd("learn", &mut host);
+        assert!(out.contains("uso: /learn"), "{out}");
+        let (_, out) = run_cmd("learn usar tabs", &mut host);
+        assert!(out.contains("usar tabs"), "{out}");
+        let (_, out) = run_cmd("goal", &mut host);
+        assert!(out.contains("sin objetivo"), "{out}");
+        let (_, out) = run_cmd("goal terminar Fase 1", &mut host);
+        assert!(out.contains("goal: terminar Fase 1"), "{out}");
+        let (_, out) = run_cmd("goal off", &mut host);
+        assert!(out.contains("goal eliminado"), "{out}");
     }
 
     #[test]

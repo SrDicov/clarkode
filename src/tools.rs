@@ -1,4 +1,4 @@
-//! Static tool dispatch: bash, read_file, write_file, edit_file, subagent.
+//! Static tool dispatch: bash, read_file, list_dir, grep, write_file, edit_file, subagent.
 
 use std::io::Read;
 use std::os::unix::process::CommandExt;
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::core::{INLINE_LIMIT, Result, ToolOutput};
+use crate::core::{Error, INLINE_LIMIT, Result, ToolOutput};
 use crate::session::Session;
 
 /// Context the network agent hands to tools that spawn other processes.
@@ -18,6 +18,33 @@ pub struct ToolCtx<'a> {
     pub effort: &'a str,
     pub base_url: &'a str,
     pub depth: u32,
+    pub yolo: bool,
+}
+
+/// Subject line used for permission rules: the command, path or task a call
+/// acts on. Empty when the tool names nothing concrete.
+pub fn subject(tool: &str, args: &[u8]) -> String {
+    #[derive(Deserialize)]
+    struct A {
+        #[serde(default)]
+        command: Option<String>,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        task: Option<String>,
+        #[serde(default)]
+        pattern: Option<String>,
+    }
+    let Ok(a) = serde_json::from_slice::<A>(args) else {
+        return String::new();
+    };
+    match tool {
+        "bash" => a.command.unwrap_or_default(),
+        "read_file" | "list_dir" | "write_file" | "edit_file" => a.path.unwrap_or_default(),
+        "subagent" => a.task.unwrap_or_default(),
+        "grep" => a.pattern.unwrap_or_default(),
+        _ => String::new(),
+    }
 }
 
 /// Subagent defaults: a child turn gets at most this long unless asked.
@@ -26,7 +53,8 @@ const DEFAULT_SUBAGENT_TIMEOUT_S: u64 = 300;
 pub const TOOLS_JSON: &[u8] = br#"[
 {"type":"function","function":{"name":"bash","description":"Run a shell command.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_s":{"type":"integer"}},"required":["command"]}}},
 {"type":"function","function":{"name":"read_file","description":"Read a text file.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},
-{"type":"function","function":{"name":"list_dir","description":"List one directory, names only.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":[]}}},
+{"type":"function","function":{"name":"list_dir","description":"List a directory, names only. Optional max_depth recurses (default 1, cap 4).","parameters":{"type":"object","properties":{"path":{"type":"string"},"max_depth":{"type":"integer"}},"required":[]}}},
+{"type":"function","function":{"name":"grep","description":"Literal substring search (no regex): print path:line:text for every line containing the pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}}},
 {"type":"function","function":{"name":"write_file","description":"Write a text file, replacing it.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
 {"type":"function","function":{"name":"edit_file","description":"Replace exactly one occurrence of old with new.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}}},
 {"type":"function","function":{"name":"subagent","description":"Delegate one self-contained task to an isolated child clarkode (fresh session, same endpoint). Reply is the child's final answer. No nesting.","parameters":{"type":"object","properties":{"task":{"type":"string"},"model":{"type":"string"},"effort":{"type":"string","enum":["none","low","high","max"]},"timeout_s":{"type":"integer"}},"required":["task"]}}}
@@ -308,6 +336,8 @@ fn list_dir(_session: &mut Session, args: &[u8]) -> Result<ToolRun> {
     struct Args {
         #[serde(default)]
         path: Option<String>,
+        #[serde(default)]
+        max_depth: Option<i64>,
     }
     let a: Args = match serde_json::from_slice(args) {
         Ok(a) => a,
@@ -317,30 +347,133 @@ fn list_dir(_session: &mut Session, args: &[u8]) -> Result<ToolRun> {
             )));
         }
     };
-    let dir = a.path.unwrap_or_else(|| ".".into());
+    let dir = a.path.clone().unwrap_or_else(|| ".".into());
+    // ponytail: depth capped at 4 and 500 entries; upgrade if huge trees matter.
+    const MAX_DEPTH: i64 = 4;
+    let max_depth = a.max_depth.unwrap_or(1).clamp(1, MAX_DEPTH) as usize;
     let mut names: Vec<String> = Vec::new();
-    for entry in std::fs::read_dir(&dir)? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name == ".git" {
-            continue;
+    fn walk(base: &std::path::Path, prefix: &str, depth_left: usize, names: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(base) else {
+            return;
+        };
+        let mut kids: Vec<(String, bool, std::path::PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == ".git" || name == "target" || name == "node_modules" {
+                continue;
+            }
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            kids.push((name, is_dir, entry.path()));
         }
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        names.push(if is_dir { format!("{name}/") } else { name });
-        if names.len() >= MAX_LIST {
-            break;
+        kids.sort_by(|x, y| x.0.cmp(&y.0));
+        for (name, is_dir, path) in kids {
+            if names.len() >= MAX_LIST {
+                return;
+            }
+            let shown = if is_dir {
+                format!("{prefix}{name}/")
+            } else {
+                format!("{prefix}{name}")
+            };
+            names.push(shown);
+            if is_dir && depth_left > 1 {
+                walk(&path, &format!("{prefix}{name}/"), depth_left - 1, names);
+                if names.len() >= MAX_LIST {
+                    return;
+                }
+            }
         }
     }
+    if !std::path::Path::new(&dir).is_dir() {
+        return Err(Error::Tool(format!("{dir} is not a directory")));
+    }
+    walk(std::path::Path::new(&dir), "", max_depth, &mut names);
     if names.is_empty() {
         return Ok(ToolRun::ok(format!("{dir}: (empty)")));
     }
-    names.sort_unstable();
     let note = if names.len() >= MAX_LIST {
         format!("\n[... capped at {MAX_LIST} entries]")
     } else {
         String::new()
     };
     Ok(ToolRun::ok(format!("{dir}:\n{}{note}", names.join("\n"))))
+}
+
+const MAX_GREP_FILE: u64 = 1 << 20;
+const MAX_GREP_MATCHES: usize = 500;
+
+fn grep(session: &mut Session, args: &[u8]) -> Result<ToolRun> {
+    #[derive(Deserialize)]
+    struct Args {
+        pattern: String,
+        #[serde(default)]
+        path: Option<String>,
+    }
+    let a: Args = match serde_json::from_slice(args) {
+        Ok(a) => a,
+        Err(e) => return Ok(ToolRun::err(format!("error: invalid grep arguments: {e}"))),
+    };
+    if a.pattern.is_empty() {
+        return Ok(ToolRun::err("error: grep pattern is empty"));
+    }
+    let root = a.path.unwrap_or_else(|| ".".into());
+    let mut hits: Vec<String> = Vec::new();
+    fn scan_file(path: &std::path::Path, pattern: &str, hits: &mut Vec<String>) -> Result<()> {
+        let meta = std::fs::metadata(path)?;
+        if !meta.file_type().is_file() || meta.len() > MAX_GREP_FILE {
+            return Ok(());
+        }
+        let bytes = std::fs::read(path)?;
+        let text = String::from_utf8_lossy(&bytes);
+        for (i, line) in text.lines().enumerate() {
+            if hits.len() >= MAX_GREP_MATCHES {
+                return Ok(());
+            }
+            if line.contains(pattern) {
+                hits.push(format!("{}:{}:{}", path.display(), i + 1, line.trim_end()));
+            }
+        }
+        Ok(())
+    }
+    fn scan_dir(dir: &std::path::Path, pattern: &str, hits: &mut Vec<String>) -> Result<()> {
+        for entry in std::fs::read_dir(dir)?.flatten() {
+            if hits.len() >= MAX_GREP_MATCHES {
+                return Ok(());
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == ".git" || name == "target" || name == "node_modules" {
+                continue;
+            }
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                scan_dir(&entry.path(), pattern, hits)?;
+            } else if ft.is_file() {
+                scan_file(&entry.path(), pattern, hits)?;
+            }
+        }
+        Ok(())
+    }
+    let meta = std::fs::metadata(&root)?;
+    if meta.is_dir() {
+        scan_dir(std::path::Path::new(&root), &a.pattern, &mut hits)?;
+    } else {
+        scan_file(std::path::Path::new(&root), &a.pattern, &mut hits)?;
+    }
+    if hits.is_empty() {
+        return Ok(ToolRun::ok(format!(
+            "grep {:?} en {}: sin coincidencias",
+            a.pattern, root
+        )));
+    }
+    let mut out = hits.join("\n");
+    if hits.len() >= MAX_GREP_MATCHES {
+        out.push_str(&format!("\n[... capped at {MAX_GREP_MATCHES} matches]"));
+    }
+    let _ = session; // ponytail: match count bounds output; upgrade to result store if lines get huge.
+    Ok(ToolRun::ok(format!(
+        "grep {:?} en {}:\n{}",
+        a.pattern, root, out
+    )))
 }
 
 fn run_subagent(session: &mut Session, args: &[u8], ctx: Option<&ToolCtx>) -> Result<ToolRun> {
@@ -388,8 +521,11 @@ fn run_subagent(session: &mut Session, args: &[u8], ctx: Option<&ToolCtx>) -> Re
     let file = std::fs::File::create(&log_path)?;
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(exe);
-    cmd.arg("ask")
-        .arg("--effort")
+    cmd.arg("ask");
+    if ctx.yolo {
+        cmd.arg("--yolo");
+    }
+    cmd.arg("--effort")
         .arg(effort)
         .arg("--model")
         .arg(model)
@@ -463,6 +599,7 @@ pub fn dispatch_ctx(
         "bash" => run_bash(session, args),
         "read_file" => read_file(session, args),
         "list_dir" => list_dir(session, args),
+        "grep" => grep(session, args),
         "write_file" => write_file(session, args),
         "edit_file" => edit_file(session, args),
         "subagent" => run_subagent(session, args, ctx),
@@ -500,6 +637,7 @@ mod tests {
                 "bash",
                 "read_file",
                 "list_dir",
+                "grep",
                 "write_file",
                 "edit_file",
                 "subagent"
@@ -520,6 +658,7 @@ mod tests {
             effort: "low",
             base_url: "http://127.0.0.1:1/v1",
             depth: 1,
+            yolo: false,
         };
         let r = dispatch_ctx(&mut s, "subagent", br#"{"task":"hola"}"#, Some(&ctx));
         assert!(!r.ok && r.text.contains("nesting"), "{}", r.text);

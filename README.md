@@ -25,6 +25,7 @@ clarkode doctor                             # valida clave, modelo, URL y conect
 clarkode models                             # GET /v1/models del endpoint configurado
 clarkode local                              # sin red: JSONL {"tool":..,"args":..}
 clarkode ask --model pro --effort high --image foto.png "mira esto"
+clarkode ask --profile subq --yolo "corre tests"   # perfil de config.json, sin confirmar tools
 clarkode tui --session trabajo --system-file persona.md
 ```
 
@@ -36,6 +37,8 @@ Variables de entorno:
 | `DEEPSEEK_BASE_URL` | Default `https://api.deepseek.com`. Solo `https://`. |
 | `DEEPSEEK_MODEL` | Default `deepseek-flash`. |
 | `CLARKODE_SESSION` | Directorio de sesión; precedencia sobre `--session`. |
+| `CLARKODE_CONFIG` | Ruta de `config.json` (sola, sin fusión). |
+| `CLARKODE_PROFILE` | Perfil activo si no hay `--profile`. |
 
 Cualquier endpoint OpenAI-compatible sirve, con `http://` o `https://`:
 `ask`, `tui`, `doctor` y `models` aceptan `--base-url <url>` y `--model <nombre>`;
@@ -54,6 +57,41 @@ clarkode ask --base-url http://127.0.0.1:8090/v1 --model mi-modelo --effort max 
 `--session <nombre>` usa `.clarkode/sessions/<nombre>/` (nombre `[A-Za-z0-9._-]`).
 Una sesión admite un solo escritor (`flock` sobre `.lock`).
 
+Configuración (`config.json`): se leen `~/.config/clarkode/config.json` y
+`.clarkode/config.json` (el de proyecto manda campo a campo); con
+`CLARKODE_CONFIG` se lee solo ese fichero. Sin clave en disco: cada perfil
+nombra la variable (`api_key_env`, default `DEEPSEEK_API_KEY`).
+
+```json
+{
+  "profile": "subq",
+  "profiles": {
+    "subq": {
+      "base_url": "http://127.0.0.1:8090/v1",
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "default_model": "mi-modelo",
+      "supports_reasoning_effort": false
+    }
+  },
+  "permissions": {
+    "allow": ["read_file", "list_dir", "grep"],
+    "ask": ["bash", "write_file", "edit_file", "subagent"],
+    "deny": ["bash:rm *"]
+  }
+}
+```
+
+`--profile <nombre>` fuerza un perfil en `ask`/`tui`/`doctor`/`models`/`bot`;
+precedencia de URL/modelo: flag explícita > perfil > `DEEPSEEK_BASE_URL`/
+`DEEPSEEK_MODEL` > defaults. `supports_reasoning_effort: false` omite el campo
+`reasoning_effort` (hay proveedores que rechazan `"none"`).
+
+Permisos por tool (`allow`/`ask`/`deny`, globs `tool:sujeto*`): en la TUI,
+`ask` confirma inline `[y/n/a]` (`a` = siempre en esta sesión); en CLI y bots
+`ask` es fail-closed salvo `--yolo`. Sin config, lectura (`read_file`,
+`list_dir`, `grep`) es allow y el resto ask. `/plan` sigue bloqueando duro
+`bash`/`write_file`/`edit_file`/`subagent` aunque haya `--yolo`.
+
 El system prompt es el de Clarkode más `AGENTS.md` del directorio actual si
 existe. `--system-file <ruta>` reemplaza esa lectura: nunca se cargan ambos.
 
@@ -63,7 +101,8 @@ existe. `--system-file <ruta>` reemplaza esa lectura: nunca se cargan ambos.
 `/plan [on|off|toggle]`, `/session [list|<nombre>|new <nombre>|rm <nombre>]`,
 `/rename [<viejo>] <nuevo>` (con un solo argumento renombra la sesión actual), `/models` (lista del endpoint con contexto, salida,
 modalidades y flags; `*` marca el modelo actual), `/img <ruta>` (preview PNG en
-half-blocks o tarjeta), `/undo`, `/compact`, `/clear`, `/exit`.
+half-blocks o tarjeta), `/init`, `/learn <texto>`, `/goal [texto|off]`,
+`/permissions`, `/undo`, `/compact`, `/clear`, `/exit`.
 
 Teclear `/` abre un popup filtrable de comandos: Tab completa, ↑/↓ eligen,
 Esc limpia. El editor acepta paste multilínea (DEC 2004 con watchdog; un paste
@@ -72,9 +111,16 @@ grande entra como un token atómico `[pasted N lines]`), crece de 1 a 6 filas y
 desplaza el transcript, clic pliega/despliega bloques de tool y `[copy]` copia
 bloques de código por OSC 52; Shift+arrastrar conserva la selección nativa.
 
-`/plan` es un modo de sesión de solo lectura: `bash`, `write_file` y
-`edit_file` se rechazan en el dispatcher; `read_file` y `list_dir` siguen
-disponibles. No persiste: si el proceso muere, el modo muere con él.
+`/plan` es un modo de sesión de solo lectura: `bash`, `write_file`,
+`edit_file` y `subagent` se rechazan en el dispatcher; `read_file`,
+`list_dir` y `grep` siguen disponibles. No persiste: si el proceso muere,
+el modo muere con él.
+
+`/init` crea `.clarkode/config.json` y `AGENTS.md` si faltan (nunca
+sobrescribe). `/learn <texto>` añade una viñeta a `AGENTS.md`. `/goal`
+muestra el objetivo; `/goal <texto>` lo guarda en el config (aplica a
+sesiones nuevas, sin tocar el prefijo `system` en caliente) y `/goal off`
+lo borra. `/permissions` muestra perfil y reglas vigentes.
 
 Teclas: Enter envía, Ctrl-C cancela el turno, PgUp/PgDn scroll, ↑/↓ historial,
 Ctrl-U/W borra, Ctrl-D sale. Ctrl-Z está deshabilitado dentro de la TUI.
@@ -88,6 +134,7 @@ Ctrl-U/W borra, Ctrl-D sale. Ctrl-Z está deshabilitado dentro de la TUI.
 ```sh
 clarkode bot              # canal por defecto: telegram
 clarkode bot discord      # lista explícita (CLARKODE_CHANNELS=telegram,discord)
+clarkode bot telegram --profile subq --yolo   # perfil/permisos como ask
 ```
 
 Cada chat tiene su propio agente y su propia sesión persistente
@@ -98,7 +145,7 @@ las respuestas largas se trocean según el límite de cada plataforma
 permitido se ejecuta como un turno del agente y la respuesta se envía de
 vuelta al chat. Un mensaje que empieza por `/` se despacha
 con el mismo parser que la TUI (`/help`, `/models`, `/plan`, `/session`,
-`/status`, `/clear`, `/exit`...); `/exit` detiene el bot. Variables de Telegram:
+`/status`, `/clear`, `/exit`, `/init`, `/learn`, `/goal`, `/permissions`...); `/exit` detiene el bot. Variables de Telegram:
 
 | Variable | Efecto |
 |---|---|
@@ -157,7 +204,7 @@ nuevo es un módulo más una entrada en `NAMES`/`open()`.
 - `src/deepseek.rs` - wire OpenAI-compatible, SSE acotado, acumuladores, base64 streaming.
 - `src/transport.rs` - HTTP/1.1 síncrono, chunked, TLS, `poll(2)` + self-pipe de SIGINT.
 - `src/session.rs` - `events.jsonl` append-only, replay tolerante a torn write, result store FIFO.
-- `src/tools.rs` - dispatch estático: `bash`, `read_file`, `list_dir`, `write_file`, `edit_file`, `subagent` (hijo `clarkode ask` aislado, profundidad 1).
+- `src/tools.rs` - dispatch estático: `bash`, `read_file`, `list_dir`, `grep`, `write_file`, `edit_file`, `subagent` (hijo `clarkode ask` aislado, profundidad 1).
 - `src/channels.rs` - bots de chat: trait `Channel`, adaptador de Telegram (Bot API oficial) y registro de plataformas.
 - `src/tui/` - TUI mínima sobre libc + ANSI (sin ratatui/crossterm):
   `mod.rs` (estado, comandos, bucle), `render.rs` (regiones, frame, footer,
@@ -174,6 +221,7 @@ Cada módulo tiene un contrato; se extiende implementándolo, no añadiendo capa
 | `core` | Tipos puros y política sin I/O: `StoredMessage`, `AssistantWire`, `ToolCall`, `Usage`, `retry_decision`, `turn_boundary`. | Un tipo nuevo entra aquí si lo comparten agente, sesión y tests. Nunca abre sockets ni ficheros. |
 | `deepseek` | Wire OpenAI-compatible: `request_len` + `write_request` (la misma fuente decide longitud y bytes), `SseReader`, `TurnAccumulator`, `Effort`. | Otro proveedor = módulo hermano que implemente esas tres piezas; `transport` y `session` no cambian. `validate_model` es el único punto que conoce modelos. |
 | `transport` | Sockets y TLS: `TlsStream::connect`, `write_head`, `read_head`/`Body`, `wait_fd`, `install` (self-pipe de SIGINT), `cancelled`. | Un transporte nuevo (otra TLS, otro framing) implementa `Read + Write` y reusa `wait_fd`; la cancelación es global al proceso. |
+| `config` | `config.json`: perfiles de proveedor + permisos `allow/ask/deny` por glob; `/init`, `/learn`, `/goal`. | Perfil nuevo = entrada en `profiles`; permiso nuevo = regla `tool:sujeto*` en `permissions`. |
 | `tools` | `dispatch(&mut Session, name, args) -> ToolRun` y `TOOLS_JSON`. | Tool nueva = una rama en `dispatch`, una entrada en `TOOLS_JSON` y su mención en el system prompt (un test lo vigila). |
 | `session` | Log append-only con replay: `append`, `compact(keep_seq)`, `undo_last_turn`, `clear`, `store_reader`, `preview`. Un escritor por directorio (`.lock`). | Cualquier estado persistente nuevo va al log o a un fichero del directorio de sesión, nunca a variable global. |
 | `tui` | Frontend ANSI: `AgentEvent` (agente → UI) y el trait `CommandHost` (comandos → host). | Un frontend nuevo implementa `CommandHost` y consume `AgentEvent`; los comandos se testean sin terminal. |
@@ -211,7 +259,7 @@ Cada módulo tiene un contrato; se extiende implementándolo, no añadiendo capa
 | Corte | Razón | Coste de cerrarlo |
 |---|---|---|
 | aarch64 verificado | El target no está instalado y el gate no permite instalar toolchains. El código no tiene asm propio. | `rustup target add aarch64-unknown-linux-musl` + linker musl. |
-| MCP echo | Añade JSON-RPC + framing stdio (~200 líneas) sin usuario real. | Cliente MCP mínimo + servidor de eco de test. |
+| MCP (Fase 3) | JSON-RPC stdio pendiente; hoy tools fijas en binario + subagent/plugin por proceso hijo. | Cliente MCP mínimo + servidor de eco de test. |
 | Cancelación con fixture determinista | Verificada en pty (turno cancelado, TUI usable, historial válido), no con servidor de fixtures. | Un fixture más con el caso cancelado. |
 | Medición en VPS de 128 MB | Requiere acceso al VPS. | Copiar el binario y `/usr/bin/time -v`. |
 | Smoke live en CI | Requiere `DEEPSEEK_API_KEY`; no se commitea una clave. | Variable de entorno en CI. |
@@ -221,8 +269,8 @@ Cada módulo tiene un contrato; se extiende implementándolo, no añadiendo capa
 
 ## Métricas medidas (x86_64-unknown-linux-musl, release)
 
-- Binario estático stripped: **1,86 MiB** (1.950.640 B; objetivo <2,5 MiB de la spec TUI,
+- Binario estático stripped: **1,92 MiB** (2.016.176 B Fase 1; objetivo <2,5 MiB de la spec TUI,
   límite 5 MiB).
 - Cold start `--version`: **1 ms** (10 corridas).
-- VmHWM: **1.292 KiB** en TUI idle; **1.988 KiB** en un turno live con TLS,
+- VmHWM: **1.292 KiB** en TUI idle (pre-Fase 1); **1.988 KiB** en un turno live con TLS,
   streaming y tool calling (medido en HEAD con el binario release).

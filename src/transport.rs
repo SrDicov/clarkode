@@ -38,6 +38,63 @@ pub fn take_input() -> Vec<u8> {
     PENDING_INPUT.with(|p| std::mem::take(&mut *p.borrow_mut()))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "tls"), allow(dead_code))]
+pub enum ConfirmAnswer {
+    Yes,
+    No,
+    Always,
+}
+
+/// Wait for one `y`/`n`/`a` keypress on stdin (raw mode in the TUI, so a
+/// single byte is enough). Returns `No` on cancel/EOF/other keys.
+#[cfg(feature = "tls")]
+pub fn confirm_answer() -> ConfirmAnswer {
+    // Bytes already drained during the network wait may hold the answer.
+    for b in take_input() {
+        match b {
+            b'y' | b'Y' => return ConfirmAnswer::Yes,
+            b'a' | b'A' => return ConfirmAnswer::Always,
+            b'n' | b'N' | 3 | 27 => return ConfirmAnswer::No,
+            _ => {}
+        }
+    }
+    loop {
+        if cancelled() {
+            return ConfirmAnswer::No;
+        }
+        // SAFETY: valid pollfd array; stdin is fd 0.
+        let mut pfd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let n = unsafe { libc::poll(&mut pfd, 1, 10) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return ConfirmAnswer::No;
+        }
+        if n == 0 {
+            continue;
+        }
+        let mut buf = [0u8; 1];
+        // SAFETY: valid buffer, fd 0.
+        let k = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr() as *mut libc::c_void, 1) };
+        if k <= 0 {
+            return ConfirmAnswer::No;
+        }
+        match buf[0] {
+            b'y' | b'Y' => return ConfirmAnswer::Yes,
+            b'a' | b'A' => return ConfirmAnswer::Always,
+            b'n' | b'N' | 3 | 27 => return ConfirmAnswer::No,
+            _ => {}
+        }
+    }
+}
+
 static SIGNAL_WRITE_FD: AtomicI32 = AtomicI32::new(NO_FD);
 static SIGNAL_READ_FD: AtomicI32 = AtomicI32::new(NO_FD);
 static CANCELLED: AtomicBool = AtomicBool::new(false);

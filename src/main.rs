@@ -5,6 +5,8 @@
 // harness, compiled out by the `tls` feature. Keeping one source avoids a fork.
 #[cfg(feature = "tls")]
 mod channels;
+#[cfg(feature = "tls")]
+mod config;
 #[cfg_attr(not(feature = "tls"), allow(dead_code))]
 mod core;
 #[cfg(feature = "tls")]
@@ -61,7 +63,7 @@ fn sessions_root() -> PathBuf {
 
 #[cfg(feature = "tls")]
 const SYSTEM_PROMPT: &str = "You are Clarkode, a minimal coding agent in the user's terminal. \
-You have tools: bash, read_file, list_dir, write_file, edit_file, subagent. Use subagent for one self-contained side task (isolated child, fresh session, same endpoint); it cannot nest. Work in the current directory. \
+You have tools: bash, read_file, list_dir, grep, write_file, edit_file, subagent. Use subagent for one self-contained side task (isolated child, fresh session, same endpoint); it cannot nest. Work in the current directory. \
 Inspect before editing; prefer small verifiable steps; verify with bash after changes. \
 Never invent file contents. If a tool fails, read the error and adapt. \
 Answer in the user's language, concise.";
@@ -247,10 +249,12 @@ struct AskArgs {
     prompt: String,
     effort: Effort,
     image: Option<PathBuf>,
-    model: String,
+    model: Option<String>,
     session: Option<String>,
     system_file: Option<PathBuf>,
     base_url: Option<String>,
+    profile: Option<String>,
+    yolo: bool,
 }
 
 /// Strict validation only applies to the stock DeepSeek endpoint.
@@ -277,7 +281,7 @@ fn check_model_switch(model: &str, has_images: bool) -> Result<()> {
 /// Tools that mutate state: hard-blocked while plan mode is on.
 #[cfg(feature = "tls")]
 fn plan_denied(name: &str) -> bool {
-    matches!(name, "bash" | "write_file" | "edit_file")
+    matches!(name, "bash" | "write_file" | "edit_file" | "subagent")
 }
 
 #[cfg(feature = "tls")]
@@ -306,6 +310,8 @@ struct CliArgs {
     session: Option<String>,
     system_file: Option<PathBuf>,
     image: Option<PathBuf>,
+    profile: Option<String>,
+    yolo: bool,
     words: Vec<String>,
 }
 
@@ -322,6 +328,11 @@ fn parse_flags(args: &[String], allowed: &[&str]) -> Result<CliArgs> {
         }
         if !allowed.contains(&flag) {
             return Err(Error::Config(format!("unknown option {flag}")));
+        }
+        if flag == "--yolo" {
+            out.yolo = true;
+            i += 1;
+            continue;
         }
         i += 1;
         let value = args
@@ -341,6 +352,7 @@ fn parse_flags(args: &[String], allowed: &[&str]) -> Result<CliArgs> {
             }
             "--system-file" => out.system_file = Some(PathBuf::from(value)),
             "--image" => out.image = Some(PathBuf::from(value)),
+            "--profile" => out.profile = Some(value.clone()),
             _ => {}
         }
         i += 1;
@@ -359,6 +371,8 @@ fn parse_ask(args: &[String]) -> Result<AskArgs> {
             "--image",
             "--model",
             "--base-url",
+            "--profile",
+            "--yolo",
         ],
     )?;
     if a.words.is_empty() {
@@ -368,10 +382,12 @@ fn parse_ask(args: &[String]) -> Result<AskArgs> {
         prompt: a.words.join(" "),
         effort: a.effort.unwrap_or(Effort::High),
         image: a.image,
-        model: a.model.unwrap_or_else(default_model),
+        model: a.model,
         session: a.session,
         system_file: a.system_file,
         base_url: a.base_url,
+        profile: a.profile,
+        yolo: a.yolo,
     })
 }
 
@@ -617,6 +633,13 @@ struct Agent {
     metrics: core::Metrics,
     plan_mode: bool,
     depth: u32,
+    permissions: config::Permissions,
+    yolo: bool,
+    interactive: bool,
+    profile_name: String,
+    supports_vision: Option<bool>,
+    supports_effort: bool,
+    goal: Option<String>,
 }
 
 #[cfg(feature = "tls")]
@@ -630,16 +653,34 @@ fn subagent_depth() -> u32 {
 
 #[cfg(feature = "tls")]
 impl Agent {
-    fn new(
-        model: String,
+    #[allow(clippy::too_many_arguments)]
+    fn new_cfg(
+        model: Option<String>,
         effort: Effort,
         session: &Path,
         system_file: Option<&Path>,
         base_url: Option<&str>,
+        profile: Option<&str>,
+        yolo: bool,
+        interactive: bool,
     ) -> Result<Agent> {
-        let api_key = std::env::var("DEEPSEEK_API_KEY")
-            .map_err(|_| Error::Config("DEEPSEEK_API_KEY is not set".into()))?;
-        let url = base_url.map(str::to_string).unwrap_or_else(base_url_env);
+        let cfg = config::load()?;
+        let (profile_name, prof) = cfg.selected_for(profile);
+        let permissions = cfg.permissions();
+        let goal = cfg.goal.clone();
+        let supports_vision = prof.supports_vision;
+        let supports_effort = prof.supports_reasoning_effort.unwrap_or(true);
+        let api_key = {
+            let var = prof.api_key_env.as_deref().unwrap_or("DEEPSEEK_API_KEY");
+            std::env::var(var).map_err(|_| Error::Config(format!("{var} is not set")))?
+        };
+        let url = base_url
+            .map(str::to_string)
+            .or_else(|| prof.base_url.clone())
+            .unwrap_or_else(base_url_env);
+        let model = model
+            .or_else(|| prof.default_model.clone())
+            .unwrap_or_else(default_model);
         let base = parse_base_url(&url)?;
         let depth = subagent_depth();
         if base.is_deepseek() {
@@ -660,6 +701,10 @@ impl Agent {
             }
             system.push_str("\n\n");
             system.push_str(&extra);
+        }
+        if let Some(g) = &goal {
+            system.push_str("\n\nGoal: ");
+            system.push_str(g);
         }
         let mut sys = Vec::new();
         sys.extend_from_slice(br#"{"role":"system","content":"#);
@@ -685,6 +730,13 @@ impl Agent {
             },
             plan_mode: false,
             depth,
+            permissions,
+            yolo,
+            interactive,
+            profile_name,
+            supports_vision,
+            supports_effort,
+            goal,
         })
     }
 
@@ -704,12 +756,114 @@ impl Agent {
             model,
             self.session.messages.iter().any(|m| m.image.is_some()),
         )?;
+        if self.supports_vision == Some(false)
+            && self.session.messages.iter().any(|m| m.image.is_some())
+        {
+            return Err(Error::Config(format!(
+                "{model} does not support images (profile supports_vision=false)"
+            )));
+        }
         self.model = model.to_string();
         Ok(())
     }
 
     fn set_effort(&mut self, effort: Effort) {
         self.effort = effort;
+    }
+
+    fn effort_opt(&self) -> Option<Effort> {
+        if self.supports_effort {
+            Some(self.effort)
+        } else {
+            None
+        }
+    }
+
+    /// Some(run) = this call must be refused (deny, or ask unanswered).
+    fn permission_denied(
+        &mut self,
+        tool: &str,
+        args: &[u8],
+        sink: &mut dyn FnMut(AgentEvent<'_>),
+    ) -> Option<tools::ToolRun> {
+        if self.yolo {
+            return None;
+        }
+        let subject = tools::subject(tool, args);
+        match self.permissions.decision(tool, &subject) {
+            config::Decision::Allow => None,
+            config::Decision::Deny => Some(tools::ToolRun {
+                ok: false,
+                text: format!("error: permission denied for {tool} {subject} (deny en config)"),
+            }),
+            config::Decision::Ask => {
+                if !self.interactive {
+                    return Some(tools::ToolRun {
+                        ok: false,
+                        text: format!(
+                            "error: {tool} {subject} requires confirmation (TUI interactiva o --yolo)"
+                        ),
+                    });
+                }
+                let prompt = format!("permitir {tool} {subject}? [y/n/a]");
+                sink(AgentEvent::Status(&prompt));
+                use transport::ConfirmAnswer::*;
+                match transport::confirm_answer() {
+                    Yes => None,
+                    Always => {
+                        self.yolo = true;
+                        None
+                    }
+                    No => Some(tools::ToolRun {
+                        ok: false,
+                        text: format!("error: permiso rechazado para {tool} {subject}"),
+                    }),
+                }
+            }
+        }
+    }
+
+    fn permissions_report(&self) -> String {
+        let mut out = format!(
+            "perfil: {}\n{}",
+            self.profile_name,
+            self.permissions.report()
+        );
+        if self.yolo {
+            out.push_str("\n  --yolo: activo (todo allow)");
+        }
+        out
+    }
+
+    fn goal_text(&self) -> String {
+        self.goal
+            .clone()
+            .unwrap_or_else(|| "sin objetivo (usa /goal <texto>)".into())
+    }
+
+    fn set_goal(&mut self, goal: Option<&str>) -> Result<String> {
+        let path = config::set_goal(goal)?;
+        self.goal = goal
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+            .map(str::to_string);
+        Ok(match &self.goal {
+            Some(g) => format!(
+                "goal: {g} (guardado en {}; aplica a sesiones nuevas)",
+                path.display()
+            ),
+            None => format!("goal eliminado ({}", path.display()),
+        })
+    }
+
+    fn init_project(&mut self) -> Result<String> {
+        let mut s = config::init_project()?;
+        s.push_str(" (reinicia para recargar perfil/permisos)");
+        Ok(s)
+    }
+
+    fn learn(&mut self, fact: &str) -> Result<String> {
+        config::learn(fact)
     }
 
     fn plan_mode(&self) -> bool {
@@ -908,10 +1062,11 @@ impl Agent {
             .checked_div(total)
             .unwrap_or(0);
         format!(
-            "model {} · effort {} · plan {} · {} msgs · {:.1}/{:.1} KiB historia · cache sesión {}/{} ({pct}%) · último turno: prompt {} (cache {}/{})",
+            "model {} · effort {} · plan {} · perfil {} · {} msgs · {:.1}/{:.1} KiB historia · cache sesión {}/{} ({pct}%) · último turno: prompt {} (cache {}/{})",
             self.model,
             self.effort.as_str(),
             if self.plan_mode { "on" } else { "off" },
+            self.profile_name,
             self.session.messages.len(),
             self.session.history_bytes() as f64 / 1024.0,
             self.session.history_limit() as f64 / 1024.0,
@@ -983,15 +1138,20 @@ impl Agent {
                         tools::ToolRun {
                             ok: false,
                             text: "error: plan mode is read-only: bash, write_file and \
-                                   edit_file are disabled; use read_file or list_dir, or /plan off"
+                                   edit_file and subagent are disabled; use read_file, list_dir or grep, or /plan off"
                                 .into(),
                         }
+                    } else if let Some(denied) =
+                        self.permission_denied(&call.name, &call.arguments, sink)
+                    {
+                        denied
                     } else {
                         let ctx = tools::ToolCtx {
                             model: &self.model,
                             effort: self.effort.as_str(),
                             base_url: &self.base_url,
                             depth: self.depth,
+                            yolo: self.yolo,
                         };
                         tools::dispatch_ctx(
                             &mut self.session,
@@ -1028,12 +1188,12 @@ impl Agent {
         core::Usage,
         Option<f64>,
     )> {
-        let len = deepseek::request_len(
+        let len = deepseek::request_len_opt(
             &self.system_json,
             &self.session.messages,
             tools::TOOLS_JSON,
             &self.model,
-            self.effort,
+            self.effort_opt(),
         );
         with_retry(|s| self.send_once(len, s), sink)
     }
@@ -1054,7 +1214,7 @@ impl Agent {
             &self.system_json,
             &self.session.messages,
             &self.model,
-            self.effort,
+            self.effort_opt(),
             content_length,
             &mut |delta| {
                 sink(match delta {
@@ -1119,7 +1279,7 @@ fn exchange<S: std::io::Read + std::io::Write>(
     system_json: &[u8],
     messages: &[StoredMessage],
     model: &str,
-    effort: Effort,
+    effort: Option<Effort>,
     content_length: u64,
     on_delta: &mut dyn FnMut(Delta<'_>),
 ) -> Result<Sent> {
@@ -1135,7 +1295,7 @@ fn exchange<S: std::io::Read + std::io::Write>(
     ) {
         return retry_or_fatal(e);
     }
-    deepseek::write_request(
+    deepseek::write_request_opt(
         &mut stream,
         system_json,
         messages,
@@ -1257,18 +1417,27 @@ fn retry_or_fatal(e: std::io::Error) -> Result<Sent> {
 
 #[cfg(feature = "tls")]
 fn doctor_cmd(args: &[String]) -> Result<()> {
-    let a = parse_flags(args, &["--base-url", "--model"])?;
+    let a = parse_flags(args, &["--base-url", "--model", "--profile"])?;
     if let Some(word) = a.words.first() {
         return Err(Error::Config(format!("unexpected argument {word}")));
     }
     transport::install()?;
-    let model = a.model.unwrap_or_else(default_model);
-    let url = a.base_url.unwrap_or_else(base_url_env);
+    let cfg = config::load()?;
+    let (profile_name, prof) = cfg.selected_for(a.profile.as_deref());
+    let model = a
+        .model
+        .or_else(|| prof.default_model.clone())
+        .unwrap_or_else(default_model);
+    let url = a
+        .base_url
+        .or_else(|| prof.base_url.clone())
+        .unwrap_or_else(base_url_env);
     let base = parse_base_url(&url)?;
     if base.is_deepseek() {
         deepseek::validate_model(&model)?;
     }
-    let key = std::env::var_os("DEEPSEEK_API_KEY").is_some();
+    let key_var = prof.api_key_env.as_deref().unwrap_or("DEEPSEEK_API_KEY");
+    let key = std::env::var_os(key_var).is_some();
     let started = Instant::now();
     let stream = connect_stream(&base)?;
     let elapsed = started.elapsed();
@@ -1281,6 +1450,7 @@ fn doctor_cmd(args: &[String]) -> Result<()> {
         base.port,
         base.path
     );
+    println!("perfil: {profile_name}");
     println!("session: {}", session_dir(None).display());
     println!("api key: {}", if key { "present" } else { "MISSING" });
     println!(
@@ -1424,9 +1594,18 @@ fn fetch_models(base: &BaseUrl, api_key: &str) -> Result<Vec<ModelInfo>> {
 fn models_cmd(args: &[String]) -> Result<()> {
     transport::install()?;
     let mut base_url = None;
+    let mut profile = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--profile" => {
+                i += 1;
+                profile = Some(
+                    args.get(i)
+                        .ok_or_else(|| Error::Config("--profile needs a value".into()))?
+                        .clone(),
+                );
+            }
             "--base-url" => {
                 i += 1;
                 base_url = Some(
@@ -1439,12 +1618,17 @@ fn models_cmd(args: &[String]) -> Result<()> {
         }
         i += 1;
     }
-    let url = base_url.unwrap_or_else(base_url_env);
+    let cfg = config::load()?;
+    let (_, prof) = cfg.selected_for(profile.as_deref());
+    let url = base_url
+        .or_else(|| prof.base_url.clone())
+        .unwrap_or_else(base_url_env);
     let base = parse_base_url(&url)?;
-    let api_key = std::env::var("DEEPSEEK_API_KEY")
-        .map_err(|_| Error::Config("DEEPSEEK_API_KEY is not set".into()))?;
+    let key_var = prof.api_key_env.as_deref().unwrap_or("DEEPSEEK_API_KEY");
+    let api_key =
+        std::env::var(key_var).map_err(|_| Error::Config(format!("{key_var} is not set")))?;
     let models = fetch_models(&base, &api_key)?;
-    let current = default_model();
+    let current = prof.default_model.clone().unwrap_or_else(default_model);
     for m in &models {
         println!("{}", m.line(m.id == current));
     }
@@ -1494,18 +1678,23 @@ fn tui_cmd(args: &[String]) -> Result<()> {
             "--session",
             "--system-file",
             "--base-url",
+            "--profile",
+            "--yolo",
         ],
     )?;
     if let Some(word) = a.words.first() {
         return Err(Error::Config(format!("unexpected argument {word}")));
     }
     transport::install()?;
-    let mut agent = Agent::new(
-        a.model.unwrap_or_else(default_model),
+    let mut agent = Agent::new_cfg(
+        a.model,
         a.effort.unwrap_or(Effort::High),
         &session_dir(a.session.as_deref()),
         a.system_file.as_deref(),
         a.base_url.as_deref(),
+        a.profile.as_deref(),
+        a.yolo,
+        true,
     )?;
     tui::run(&mut agent)
 }
@@ -1514,12 +1703,15 @@ fn tui_cmd(args: &[String]) -> Result<()> {
 fn ask_cmd(args: &[String]) -> Result<()> {
     let a = parse_ask(args)?;
     transport::install()?;
-    let mut agent = Agent::new(
+    let mut agent = Agent::new_cfg(
         a.model,
         a.effort,
         &session_dir(a.session.as_deref()),
         a.system_file.as_deref(),
         a.base_url.as_deref(),
+        a.profile.as_deref(),
+        a.yolo,
+        false,
     )?;
     let mut sink = cli_sink();
     agent.user_turn(&a.prompt, a.image.as_deref(), &mut sink)
@@ -1533,10 +1725,17 @@ fn ask_cmd(args: &[String]) -> Result<()> {
 #[cfg(feature = "tls")]
 fn bot_cmd(args: &[String]) -> Result<()> {
     transport::install()?;
-    let list = match args.first() {
-        Some(list) => list.clone(),
-        None => std::env::var("CLARKODE_CHANNELS").unwrap_or_else(|_| "telegram".into()),
+    let (list, rest): (String, &[String]) = match args.first() {
+        Some(first) if !first.starts_with("--") => (first.clone(), &args[1..]),
+        _ => (
+            std::env::var("CLARKODE_CHANNELS").unwrap_or_else(|_| "telegram".into()),
+            args,
+        ),
     };
+    let bot_args = parse_flags(rest, &["--profile", "--yolo", "--model", "--base-url"])?;
+    if let Some(word) = bot_args.words.first() {
+        return Err(Error::Config(format!("unexpected argument {word}")));
+    }
     let names: Vec<&str> = list
         .split(',')
         .map(str::trim)
@@ -1577,7 +1776,16 @@ fn bot_cmd(args: &[String]) -> Result<()> {
                     Some(a) => a,
                     None => {
                         let dir = sessions_root().join(format!("bot-{}", msg.chat));
-                        match Agent::new(default_model(), Effort::High, &dir, None, None) {
+                        match Agent::new_cfg(
+                            bot_args.model.clone(),
+                            Effort::High,
+                            &dir,
+                            None,
+                            bot_args.base_url.as_deref(),
+                            bot_args.profile.as_deref(),
+                            bot_args.yolo,
+                            false,
+                        ) {
                             Ok(a) => agents.entry(msg.chat).or_insert(a),
                             Err(e) => {
                                 eprintln!("clarkode: agent error chat {}: {e}", msg.chat);
@@ -1671,12 +1879,15 @@ fn pipe_mode() -> Result<()> {
         eprintln!("clarkode: usage: clarkode [ask <prompt> | tui | local | doctor | models | bot]");
         std::process::exit(2);
     }
-    let mut agent = Agent::new(
-        default_model(),
+    let mut agent = Agent::new_cfg(
+        None,
         Effort::High,
         &session_dir(None),
         None,
         None,
+        None,
+        false,
+        false,
     )?;
     let mut sink = cli_sink();
     agent.user_turn(prompt.trim(), None, &mut sink)
@@ -2040,7 +2251,7 @@ mod tests {
                 system,
                 &session.messages,
                 MODEL_FLASH,
-                Effort::High,
+                Some(Effort::High),
                 len,
                 &mut |_d: Delta<'_>| {},
             )
@@ -2230,7 +2441,7 @@ mod tests {
                     b"{}",
                     &[],
                     MODEL_FLASH,
-                    Effort::High,
+                    Some(Effort::High),
                     len,
                     &mut |_d| {},
                 )

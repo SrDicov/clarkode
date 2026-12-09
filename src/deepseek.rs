@@ -667,7 +667,9 @@ const B_MESSAGES: &[u8] = br#"","messages":["#;
 const B_TOOLS: &[u8] = br#"],"tools":"#;
 const B_AFTER_TOOLS: &[u8] =
     br#","stream":true,"stream_options":{"include_usage":true},"reasoning_effort":""#;
+const B_AFTER_TOOLS_NO_EFFORT: &[u8] = br#","stream":true,"stream_options":{"include_usage":true}"#;
 const B_END: &[u8] = br#""}"#;
+const B_END_NO_EFFORT: &[u8] = br#"}"#;
 
 const MSG_OPEN: &[u8] = br#"{"role":""#;
 const IMG_PREFIX: &[u8] = br#"{"role":"user","content":["#;
@@ -696,6 +698,7 @@ fn message_len(m: &StoredMessage) -> u64 {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn request_len(
     system_json: &[u8],
     messages: &[StoredMessage],
@@ -703,6 +706,26 @@ pub fn request_len(
     model: &str,
     effort: Effort,
 ) -> u64 {
+    request_len_opt(system_json, messages, tools_json, model, Some(effort))
+}
+
+/// Like `request_len`, but `None` omits `reasoning_effort` entirely (some
+/// OpenAI-compatible providers reject unknown fields / the value "none").
+pub fn request_len_opt(
+    system_json: &[u8],
+    messages: &[StoredMessage],
+    tools_json: &[u8],
+    model: &str,
+    effort: Option<Effort>,
+) -> u64 {
+    let tail_len = match effort {
+        Some(_) => B_AFTER_TOOLS.len() as u64,
+        None => B_AFTER_TOOLS_NO_EFFORT.len() as u64,
+    };
+    let end_len = match effort {
+        Some(_) => B_END.len() as u64,
+        None => B_END_NO_EFFORT.len() as u64,
+    };
     B_MODEL.len() as u64
         + model.len() as u64
         + B_MESSAGES.len() as u64
@@ -710,9 +733,9 @@ pub fn request_len(
         + messages.iter().map(|m| 1 + message_len(m)).sum::<u64>()
         + B_TOOLS.len() as u64
         + tools_json.len() as u64
-        + B_AFTER_TOOLS.len() as u64
-        + effort.as_str().len() as u64
-        + B_END.len() as u64
+        + tail_len
+        + effort.map(|e| e.as_str().len() as u64).unwrap_or(0)
+        + end_len
 }
 
 fn write_message<W: Write>(w: &mut W, m: &StoredMessage) -> io::Result<()> {
@@ -741,6 +764,7 @@ fn write_message<W: Write>(w: &mut W, m: &StoredMessage) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn write_request<W: Write>(
     w: &mut W,
     system_json: &[u8],
@@ -748,6 +772,18 @@ pub fn write_request<W: Write>(
     tools_json: &[u8],
     model: &str,
     effort: Effort,
+) -> Result<()> {
+    write_request_opt(w, system_json, messages, tools_json, model, Some(effort))
+}
+
+/// Like `write_request`, but `None` omits `reasoning_effort`.
+pub fn write_request_opt<W: Write>(
+    w: &mut W,
+    system_json: &[u8],
+    messages: &[StoredMessage],
+    tools_json: &[u8],
+    model: &str,
+    effort: Option<Effort>,
 ) -> Result<()> {
     w.write_all(B_MODEL)?;
     w.write_all(model.as_bytes())?;
@@ -759,9 +795,17 @@ pub fn write_request<W: Write>(
     }
     w.write_all(B_TOOLS)?;
     w.write_all(tools_json)?;
-    w.write_all(B_AFTER_TOOLS)?;
-    w.write_all(effort.as_str().as_bytes())?;
-    w.write_all(B_END)?;
+    match effort {
+        Some(e) => {
+            w.write_all(B_AFTER_TOOLS)?;
+            w.write_all(e.as_str().as_bytes())?;
+            w.write_all(B_END)?;
+        }
+        None => {
+            w.write_all(B_AFTER_TOOLS_NO_EFFORT)?;
+            w.write_all(B_END_NO_EFFORT)?;
+        }
+    }
     Ok(())
 }
 
@@ -1250,6 +1294,19 @@ mod tests {
         assert_eq!(v["messages"].as_array().unwrap().len(), 4);
         assert_eq!(v["reasoning_effort"], "high");
         assert!(v.get("temperature").is_none());
+    }
+
+    #[test]
+    fn request_len_opt_none_omits_reasoning_effort() {
+        let system = br#"{"role":"system","content":"x"}"#;
+        let msgs = sample_messages();
+        let want = request_len_opt(system, &msgs, b"[]", MODEL_FLASH, None);
+        let mut out = Vec::new();
+        write_request_opt(&mut out, system, &msgs, b"[]", MODEL_FLASH, None).unwrap();
+        assert_eq!(out.len() as u64, want);
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert!(v.get("reasoning_effort").is_none(), "{v}");
+        assert_eq!(v["stream"], true);
     }
 
     #[test]
