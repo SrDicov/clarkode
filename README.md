@@ -74,10 +74,12 @@ nombra la variable (`api_key_env`, default `DEEPSEEK_API_KEY`).
     }
   },
   "permissions": {
-    "allow": ["read_file", "list_dir", "grep"],
+    "allow": ["read_file", "list_dir", "grep", "skill"],
     "ask": ["bash", "write_file", "edit_file", "subagent"],
     "deny": ["bash:rm *"]
-  }
+  },
+  "hooks": {"pre_tool": ["cat >/dev/null; exit 0"]},
+  "plugins": [{"command": "./mi-plugin.sh", "args": []}]
 }
 ```
 
@@ -85,6 +87,29 @@ nombra la variable (`api_key_env`, default `DEEPSEEK_API_KEY`).
 precedencia de URL/modelo: flag explícita > perfil > `DEEPSEEK_BASE_URL`/
 `DEEPSEEK_MODEL` > defaults. `supports_reasoning_effort: false` omite el campo
 `reasoning_effort` (hay proveedores que rechazan `"none"`).
+
+Skills: se descubren `SKILL.md` en `.clarkode/skills/`, `.agents/skills/`,
+`.claude/skills/` y `~/.config/clarkode/skills/` al abrir sesión. El índice
+(nombre + descripción del frontmatter, 1 línea/skill) va al system prompt
+fijado; la tool `skill` carga el cuerpo completo bajo demanda. Sin skills no
+cambia nada. Cap: 32 skills en el índice, 256 KiB de cuerpo
+(`// ponytail:` en `src/tools.rs`).
+
+Plugins ejecutables: cada entrada de `plugins` se ejecuta una vez con
+`--describe` al abrir sesión y debe imprimir
+`{"tools":[{"name":"...","description":"...","parameters":{...}}]}`. Sus
+tools se añaden a `tools_json` en orden de descubrimiento (sin plugins, los
+bytes canónicos son los de siempre) y se invocan por stdin con
+`{"tool":"...","arguments":{...}}`; stdout es el resultado. Un plugin roto
+se cuenta como omitido (`/permissions` lo muestra), nunca es fatal. Nombres
+que colisionan con built-ins se descartan. Cap: 16 tools/plugin, 120 s por
+llamada. Sin `dlopen` ni runtime embebido: proceso hijo como `subagent`.
+
+Hooks `pre_tool`: cada comando de `hooks.pre_tool` recibe
+`{"event":"pre_tool","tool":"...","arguments":{...}}` por stdin antes de
+permisos. `exit 0` permite, `exit 2` bloquea (su salida va al modelo como
+razón), cualquier otro exit se ignora. En `/plan` el bloqueo duro manda
+antes que el hook.
 
 Permisos por tool (`allow`/`ask`/`deny`, globs `tool:sujeto*`): en la TUI,
 `ask` confirma inline `[y/n/a]` (`a` = siempre en esta sesión); en CLI y bots
@@ -204,7 +229,7 @@ nuevo es un módulo más una entrada en `NAMES`/`open()`.
 - `src/deepseek.rs` - wire OpenAI-compatible, SSE acotado, acumuladores, base64 streaming.
 - `src/transport.rs` - HTTP/1.1 síncrono, chunked, TLS, `poll(2)` + self-pipe de SIGINT.
 - `src/session.rs` - `events.jsonl` append-only, replay tolerante a torn write, result store FIFO.
-- `src/tools.rs` - dispatch estático: `bash`, `read_file`, `list_dir`, `grep`, `write_file`, `edit_file`, `subagent` (hijo `clarkode ask` aislado, profundidad 1).
+- `src/tools.rs` - dispatch estático: `bash`, `read_file`, `list_dir`, `grep`, `write_file`, `edit_file`, `skill`, `subagent` (hijo `clarkode ask` aislado, profundidad 1) y tools de plugin.
 - `src/channels.rs` - bots de chat: trait `Channel`, adaptador de Telegram (Bot API oficial) y registro de plataformas.
 - `src/tui/` - TUI mínima sobre libc + ANSI (sin ratatui/crossterm):
   `mod.rs` (estado, comandos, bucle), `render.rs` (regiones, frame, footer,
@@ -259,7 +284,7 @@ Cada módulo tiene un contrato; se extiende implementándolo, no añadiendo capa
 | Corte | Razón | Coste de cerrarlo |
 |---|---|---|
 | aarch64 verificado | El target no está instalado y el gate no permite instalar toolchains. El código no tiene asm propio. | `rustup target add aarch64-unknown-linux-musl` + linker musl. |
-| MCP (Fase 3) | JSON-RPC stdio pendiente; hoy tools fijas en binario + subagent/plugin por proceso hijo. | Cliente MCP mínimo + servidor de eco de test. |
+| MCP (Fase 3) | JSON-RPC stdio pendiente; hoy tools de plugin por proceso hijo + `subagent`. | Cliente MCP mínimo + servidor de eco de test. |
 | Cancelación con fixture determinista | Verificada en pty (turno cancelado, TUI usable, historial válido), no con servidor de fixtures. | Un fixture más con el caso cancelado. |
 | Medición en VPS de 128 MB | Requiere acceso al VPS. | Copiar el binario y `/usr/bin/time -v`. |
 | Smoke live en CI | Requiere `DEEPSEEK_API_KEY`; no se commitea una clave. | Variable de entorno en CI. |
@@ -269,7 +294,7 @@ Cada módulo tiene un contrato; se extiende implementándolo, no añadiendo capa
 
 ## Métricas medidas (x86_64-unknown-linux-musl, release)
 
-- Binario estático stripped: **1,92 MiB** (2.016.176 B Fase 1; objetivo <2,5 MiB de la spec TUI,
+- Binario estático stripped: **1,96 MiB** (2.053.040 B Fase 2; objetivo <2,5 MiB de la spec TUI,
   límite 5 MiB).
 - Cold start `--version`: **1 ms** (10 corridas).
 - VmHWM: **1.292 KiB** en TUI idle (pre-Fase 1); **1.988 KiB** en un turno live con TLS,

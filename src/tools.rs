@@ -1,6 +1,6 @@
-//! Static tool dispatch: bash, read_file, list_dir, grep, write_file, edit_file, subagent.
+//! Static tool dispatch: bash, read_file, list_dir, grep, write_file, edit_file, skill, subagent, plus plugin tools.
 
-use std::io::Read;
+use std::io::{Read, Write as _};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -19,6 +19,150 @@ pub struct ToolCtx<'a> {
     pub base_url: &'a str,
     pub depth: u32,
     pub yolo: bool,
+    pub ext: &'a Ext,
+}
+
+/// One skill found on disk: directory name, one-line description from the
+/// `SKILL.md` frontmatter, and the file to load on demand.
+#[derive(Clone, Debug)]
+pub struct Skill {
+    pub name: String,
+    pub description: String,
+    pub path: std::path::PathBuf,
+}
+
+/// A tool advertised by an executable plugin (`--describe` output).
+#[derive(Clone, Debug)]
+pub struct PluginTool {
+    pub name: String,
+    pub description: String,
+    pub parameters: String,
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+/// Plugin binaries from config, before discovery.
+#[derive(Clone, Debug)]
+pub struct PluginSpec {
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+/// Extensions fixed at session open: skills index + plugin tools. Frozen so
+/// the canonical request prefix (system/tools) never mutates mid-session.
+#[derive(Clone, Debug, Default)]
+pub struct Ext {
+    pub skills: Vec<Skill>,
+    pub plugin_tools: Vec<PluginTool>,
+    pub skipped_plugins: usize,
+}
+
+const BUILTIN_TOOLS: &[&str] = &[
+    "bash",
+    "read_file",
+    "list_dir",
+    "grep",
+    "write_file",
+    "edit_file",
+    "subagent",
+    "skill",
+];
+
+fn valid_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Skill roots in priority order: project dirs first, then the user-global
+/// one. First definition of a name wins.
+pub fn skill_roots() -> Vec<std::path::PathBuf> {
+    let mut roots = vec![
+        std::path::PathBuf::from(".clarkode/skills"),
+        std::path::PathBuf::from(".agents/skills"),
+        std::path::PathBuf::from(".claude/skills"),
+    ];
+    if let Some(x) = std::env::var_os("XDG_CONFIG_HOME")
+        && !x.is_empty()
+    {
+        roots.push(std::path::PathBuf::from(x).join("clarkode/skills"));
+    } else if let Some(h) = std::env::var_os("HOME") {
+        roots.push(std::path::PathBuf::from(h).join(".config/clarkode/skills"));
+    }
+    roots
+}
+
+/// Minimal frontmatter scan: `name:`/`description:` lines inside a leading
+/// `---` block (quoted values unwrapped). Body is never parsed here.
+fn parse_skill_head(text: &str, fallback: &str) -> (String, String) {
+    let mut name = fallback.to_string();
+    let mut desc = String::new();
+    let mut in_head = text.starts_with("---");
+    let mut opened = !in_head;
+    for line in text.lines() {
+        if in_head {
+            if !opened {
+                opened = true;
+                continue;
+            }
+            if line.trim() == "---" {
+                in_head = false;
+                continue;
+            }
+            let Some((k, v)) = line.split_once(':') else {
+                continue;
+            };
+            let v = v.trim().trim_matches('"').trim_matches('\'');
+            match k.trim() {
+                "name" if !v.is_empty() => name = v.to_string(),
+                "description" if desc.is_empty() => desc = v.to_string(),
+                _ => {}
+            }
+        } else if desc.is_empty() && !line.trim().is_empty() && !line.starts_with('#') {
+            desc = line.trim().to_string();
+        }
+    }
+    (name, desc)
+}
+
+pub fn discover_skills_in(roots: &[std::path::PathBuf]) -> Vec<Skill> {
+    let mut out: Vec<Skill> = Vec::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        let mut dirs: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            if out.len() >= 32 {
+                return out; // ponytail: 32 skills max in the index; raise if catalogues grow.
+            }
+            let file = dir.join("SKILL.md");
+            let Ok(text) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            let fallback = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let (name, description) = parse_skill_head(&text, &fallback);
+            if name.is_empty() || out.iter().any(|s| s.name == name) {
+                continue;
+            }
+            out.push(Skill {
+                name,
+                description,
+                path: file,
+            });
+        }
+    }
+    out
 }
 
 /// Subject line used for permission rules: the command, path or task a call
@@ -34,6 +178,7 @@ pub fn subject(tool: &str, args: &[u8]) -> String {
         task: Option<String>,
         #[serde(default)]
         pattern: Option<String>,
+        name: Option<String>,
     }
     let Ok(a) = serde_json::from_slice::<A>(args) else {
         return String::new();
@@ -43,6 +188,7 @@ pub fn subject(tool: &str, args: &[u8]) -> String {
         "read_file" | "list_dir" | "write_file" | "edit_file" => a.path.unwrap_or_default(),
         "subagent" => a.task.unwrap_or_default(),
         "grep" => a.pattern.unwrap_or_default(),
+        "skill" => a.name.unwrap_or_default(),
         _ => String::new(),
     }
 }
@@ -57,6 +203,7 @@ pub const TOOLS_JSON: &[u8] = br#"[
 {"type":"function","function":{"name":"grep","description":"Literal substring search (no regex): print path:line:text for every line containing the pattern.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}}},
 {"type":"function","function":{"name":"write_file","description":"Write a text file, replacing it.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
 {"type":"function","function":{"name":"edit_file","description":"Replace exactly one occurrence of old with new.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}}},
+{"type":"function","function":{"name":"skill","description":"Load the full instructions of a named skill (see the skills list in the system prompt). Returns the SKILL.md body.","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}},
 {"type":"function","function":{"name":"subagent","description":"Delegate one self-contained task to an isolated child clarkode (fresh session, same endpoint). Reply is the child's final answer. No nesting.","parameters":{"type":"object","properties":{"task":{"type":"string"},"model":{"type":"string"},"effort":{"type":"string","enum":["none","low","high","max"]},"timeout_s":{"type":"integer"}},"required":["task"]}}}
 ]"#;
 
@@ -101,6 +248,272 @@ const MAX_TIMEOUT_S: u64 = 600;
 /// Grace between SIGTERM and SIGKILL, and the poll interval while waiting.
 const KILL_GRACE: Duration = Duration::from_millis(200);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Run `cmd` (already built) with bounded output: stdin is `input` (or null),
+/// stdout+stderr go to a temp log in `session_dir/tmp`, the whole group is
+/// killed on timeout/cancel like bash. Returns (exit code, killed, output
+/// capped at INLINE_LIMIT; ponytail: no result store for plugin output).
+fn run_bounded(
+    session_dir: &std::path::Path,
+    tag: &str,
+    mut cmd: Command,
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<(Option<i32>, bool, String)> {
+    let tmp = session_dir.join("tmp");
+    std::fs::create_dir_all(&tmp)?;
+    let log_path = tmp.join(format!("{tag}-{}.log", std::process::id()));
+    let file = std::fs::File::create(&log_path)?;
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::from(file.try_clone()?))
+        .stderr(Stdio::from(file));
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let lim = libc::rlimit {
+                rlim_cur: MAX_FSIZE,
+                rlim_max: MAX_FSIZE,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &lim) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    if let Some(stdin) = child.stdin.take()
+        && let Some(bytes) = input
+    {
+        let mut stdin = stdin;
+        stdin.write_all(bytes).ok();
+    }
+    let (status, killed) = wait_with_timeout(&mut child, timeout)?;
+    let size = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+    let mut out = String::new();
+    if size > 0 {
+        let mut bytes = Vec::new();
+        std::fs::File::open(&log_path)?
+            .take((INLINE_LIMIT + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        out = String::from_utf8_lossy(&bytes).into_owned();
+        if size > INLINE_LIMIT as u64 {
+            out.push_str("\n[... truncated]");
+        }
+    }
+    std::fs::remove_file(&log_path).ok();
+    Ok((status.and_then(|s| s.code()), killed, out))
+}
+
+/// Discover plugin tools: each spec runs once with `--describe` and must
+/// print `{"tools":[{"name","description","parameters"}]}`. Bad plugins are
+/// counted in `skipped`, never fatal. First definition of a name wins;
+/// names colliding with built-ins are dropped.
+/// ponytail: 5 s describe timeout, 16 tools per plugin, 120 s per call.
+pub fn discover_plugins(
+    session_dir: &std::path::Path,
+    specs: &[PluginSpec],
+) -> (Vec<PluginTool>, usize) {
+    let mut out: Vec<PluginTool> = Vec::new();
+    let mut skipped = 0usize;
+    for spec in specs {
+        let mut cmd = Command::new(&spec.command);
+        cmd.args(&spec.args).arg("--describe");
+        let described = run_bounded(session_dir, "describe", cmd, None, Duration::from_secs(5));
+        let Ok((Some(0), false, text)) = described else {
+            skipped += 1;
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            skipped += 1;
+            continue;
+        };
+        let Some(tools) = v.get("tools").and_then(|t| t.as_array()) else {
+            skipped += 1;
+            continue;
+        };
+        let before = out.len();
+        for t in tools.iter().take(16) {
+            let Some(name) = t.get("name").and_then(|n| n.as_str()) else {
+                continue;
+            };
+            if !valid_tool_name(name)
+                || BUILTIN_TOOLS.contains(&name)
+                || out.iter().any(|p| p.name == name)
+            {
+                continue;
+            }
+            let description = t
+                .get("description")
+                .and_then(|d| d.as_str())
+                .unwrap_or("")
+                .to_string();
+            let parameters = t
+                .get("parameters")
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| r#"{"type":"object","properties":{}}"#.into());
+            out.push(PluginTool {
+                name: name.to_string(),
+                description,
+                parameters,
+                command: spec.command.clone(),
+                args: spec.args.clone(),
+            });
+        }
+        if out.len() == before {
+            skipped += 1;
+        }
+    }
+    (out, skipped)
+}
+
+/// Canonical tools array for one session: the built-in bytes verbatim when
+/// no plugin contributed (cache prefix unchanged), otherwise built-ins plus
+/// plugin tools in discovery order.
+pub fn tools_json_for(ext: &Ext) -> Vec<u8> {
+    if ext.plugin_tools.is_empty() {
+        return TOOLS_JSON.to_vec();
+    }
+    let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(TOOLS_JSON) else {
+        return TOOLS_JSON.to_vec();
+    };
+    let Some(arr) = v.as_array_mut() else {
+        return TOOLS_JSON.to_vec();
+    };
+    for pt in &ext.plugin_tools {
+        let parameters: serde_json::Value = serde_json::from_str(&pt.parameters)
+            .unwrap_or_else(|_| serde_json::json!({"type": "object", "properties": {}}));
+        arr.push(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": pt.name,
+                "description": pt.description,
+                "parameters": parameters,
+            },
+        }));
+    }
+    serde_json::to_vec(&v).unwrap_or_else(|_| TOOLS_JSON.to_vec())
+}
+
+fn run_skill(_session: &mut Session, args: &[u8], ctx: Option<&ToolCtx>) -> Result<ToolRun> {
+    #[derive(Deserialize)]
+    struct Args {
+        name: String,
+    }
+    let a: Args = match serde_json::from_slice(args) {
+        Ok(a) => a,
+        Err(e) => return Ok(ToolRun::err(format!("error: invalid skill arguments: {e}"))),
+    };
+    let Some(ctx) = ctx else {
+        return Ok(ToolRun::err(
+            "error: skill unavailable here (no session context)",
+        ));
+    };
+    let Some(skill) = ctx.ext.skills.iter().find(|s| s.name == a.name) else {
+        let names: Vec<&str> = ctx.ext.skills.iter().map(|s| s.name.as_str()).collect();
+        return Ok(ToolRun::err(format!(
+            "error: unknown skill {}; available: {}",
+            a.name,
+            names.join(", ")
+        )));
+    };
+    // ponytail: 256 KiB body cap; raise if real skills outgrow it.
+    const MAX_SKILL: usize = 256 << 10;
+    let bytes = std::fs::read(&skill.path)?;
+    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_SKILL)]).into_owned();
+    let body = if let Some(rest) = text.strip_prefix("---") {
+        match rest.find("\n---") {
+            Some(pos) => rest[pos + 4..]
+                .strip_prefix('\n')
+                .unwrap_or(&rest[pos + 4..]),
+            None => &text,
+        }
+    } else {
+        &text
+    };
+    Ok(ToolRun::ok(body.trim_start().to_string()))
+}
+
+fn run_plugin_tool(
+    session: &mut Session,
+    name: &str,
+    args: &[u8],
+    pt: &PluginTool,
+) -> Result<ToolRun> {
+    let arguments: serde_json::Value = serde_json::from_slice(args)
+        .unwrap_or_else(|_| serde_json::json!({"raw": String::from_utf8_lossy(args).into_owned()}));
+    let payload = serde_json::json!({"tool": name, "arguments": arguments}).to_string();
+    let mut cmd = Command::new(&pt.command);
+    cmd.args(&pt.args);
+    let (code, killed, out) = run_bounded(
+        &session.dir,
+        "plugin",
+        cmd,
+        Some(payload.as_bytes()),
+        Duration::from_secs(120),
+    )?;
+    if code == Some(0) && !killed {
+        Ok(ToolRun::ok(out))
+    } else {
+        Ok(ToolRun::err(format!(
+            "error: plugin tool {name} exit {:?}{}\n{out}",
+            code.unwrap_or(-1),
+            if killed { " (killed)" } else { "" }
+        )))
+    }
+}
+
+/// POSIX pre_tool hooks: each hook gets `{"event":"pre_tool","tool":..,
+/// "arguments":..}` on stdin. Exit 2 blocks (its output is the reason sent
+/// to the model); exit 0 allows; any other exit or a spawn failure is
+/// ignored (non-blocking, like the audited protocols).
+pub fn pre_tool_blocked(
+    session: &mut Session,
+    hooks: &[String],
+    tool: &str,
+    args: &[u8],
+) -> Option<ToolRun> {
+    if hooks.is_empty() {
+        return None;
+    }
+    let arguments: serde_json::Value = serde_json::from_slice(args)
+        .unwrap_or_else(|_| serde_json::json!({"raw": String::from_utf8_lossy(args).into_owned()}));
+    let payload =
+        serde_json::json!({"event": "pre_tool", "tool": tool, "arguments": arguments}).to_string();
+    for hook in hooks {
+        if hook.trim().is_empty() {
+            continue;
+        }
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(hook);
+        let Ok((code, _killed, out)) = run_bounded(
+            &session.dir,
+            "hook",
+            cmd,
+            Some(payload.as_bytes()),
+            Duration::from_secs(10),
+        ) else {
+            continue;
+        };
+        if code == Some(2) {
+            let reason = out.trim();
+            let reason = if reason.is_empty() {
+                "blocked by hook"
+            } else {
+                reason
+            };
+            return Some(ToolRun::err(format!(
+                "error: hook blocked {tool}: {reason}"
+            )));
+        }
+    }
+    None
+}
 
 fn run_bash(session: &mut Session, args: &[u8]) -> Result<ToolRun> {
     run_bash_limited(session, args, MAX_FSIZE)
@@ -603,7 +1016,14 @@ pub fn dispatch_ctx(
         "write_file" => write_file(session, args),
         "edit_file" => edit_file(session, args),
         "subagent" => run_subagent(session, args, ctx),
-        other => return ToolRun::err(format!("error: unknown tool {other}")),
+        "skill" => run_skill(session, args, ctx),
+        other => {
+            let pt = ctx.and_then(|c| c.ext.plugin_tools.iter().find(|t| t.name == other).cloned());
+            match pt {
+                Some(pt) => run_plugin_tool(session, other, args, &pt),
+                None => return ToolRun::err(format!("error: unknown tool {other}")),
+            }
+        }
     };
     match result {
         Ok(run) => run,
@@ -640,9 +1060,12 @@ mod tests {
                 "grep",
                 "write_file",
                 "edit_file",
+                "skill",
                 "subagent"
             ]
         );
+        // No plugins: the canonical bytes are the built-in ones, verbatim.
+        assert_eq!(tools_json_for(&Ext::default()), TOOLS_JSON);
     }
 
     #[test]
@@ -653,12 +1076,14 @@ mod tests {
         let r = dispatch(&mut s, "subagent", br#"{"task":"hola"}"#);
         assert!(!r.ok && r.text.contains("unavailable"), "{}", r.text);
         // Depth 1 (already a subagent): refused before any spawn.
+        let ext = Ext::default();
         let ctx = ToolCtx {
             model: "m",
             effort: "low",
             base_url: "http://127.0.0.1:1/v1",
             depth: 1,
             yolo: false,
+            ext: &ext,
         };
         let r = dispatch_ctx(&mut s, "subagent", br#"{"task":"hola"}"#, Some(&ctx));
         assert!(!r.ok && r.text.contains("nesting"), "{}", r.text);
@@ -870,6 +1295,125 @@ mod tests {
         assert!(r.text.contains("[stored results/"));
         let stored = std::fs::read_dir(dir.join("results")).unwrap().count();
         assert!(stored >= 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    #[test]
+    fn skills_discovered_and_loaded() {
+        let dir = tmpdir("skill");
+        let root = dir.join("skills-root");
+        let sdir = root.join("demo");
+        std::fs::create_dir_all(&sdir).unwrap();
+        std::fs::write(
+            sdir.join("SKILL.md"),
+            "---\nname: demo\ndescription: Skill de demostración\n---\n# Demo\nCUERPO_SKILL\n",
+        )
+        .unwrap();
+        let found = discover_skills_in(&[root]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].name, "demo");
+        assert_eq!(found[0].description, "Skill de demostración");
+        let ext = Ext {
+            skills: found,
+            ..Ext::default()
+        };
+        let mut s = Session::open(&dir).unwrap();
+        let ctx = ToolCtx {
+            model: "m",
+            effort: "low",
+            base_url: "http://127.0.0.1:1/v1",
+            depth: 0,
+            yolo: false,
+            ext: &ext,
+        };
+        let r = dispatch_ctx(&mut s, "skill", br#"{"name":"demo"}"#, Some(&ctx));
+        assert!(r.ok, "{}", r.text);
+        assert!(r.text.contains("CUERPO_SKILL"), "{}", r.text);
+        assert!(!r.text.contains("name: demo"), "{}", r.text);
+        let r = dispatch_ctx(&mut s, "skill", br#"{"name":"nope"}"#, Some(&ctx));
+        assert!(!r.ok && r.text.contains("unknown skill"), "{}", r.text);
+        // Sin ctx (modo local) también es error tipado, no panic.
+        let r = dispatch(&mut s, "skill", br#"{"name":"demo"}"#);
+        assert!(!r.ok && r.text.contains("unavailable"), "{}", r.text);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn plugin_discovered_and_called() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("plugin");
+        let script = dir.join("eco.sh");
+        std::fs::write(&script, "#!/bin/sh\nif [ \"$1\" = \"--describe\" ]; then echo '{\"tools\":[{\"name\":\"eco_hola\",\"description\":\"Eco\",\"parameters\":{\"type\":\"object\",\"properties\":{\"texto\":{\"type\":\"string\"}},\"required\":[\"texto\"]}}]}'; exit 0; fi\ninput=$(cat); printf 'ECO:%s' \"$input\"\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut s = Session::open(&dir).unwrap();
+        let specs = vec![
+            PluginSpec {
+                command: script.display().to_string(),
+                args: vec![],
+            },
+            PluginSpec {
+                command: "/nonexistent/clarkode-plugin-x".into(),
+                args: vec![],
+            },
+        ];
+        let (tools_found, skipped) = discover_plugins(&s.dir, &specs);
+        assert_eq!(tools_found.len(), 1, "{tools_found:?}");
+        assert_eq!(skipped, 1);
+        assert_eq!(tools_found[0].name, "eco_hola");
+        let tj = tools_json_for(&Ext {
+            plugin_tools: tools_found.clone(),
+            ..Ext::default()
+        });
+        let v: serde_json::Value = serde_json::from_slice(&tj).unwrap();
+        let names: Vec<&str> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"eco_hola"), "{names:?}");
+        assert!(names.contains(&"bash"), "{names:?}");
+        let ext = Ext {
+            plugin_tools: tools_found,
+            ..Ext::default()
+        };
+        let ctx = ToolCtx {
+            model: "m",
+            effort: "low",
+            base_url: "http://127.0.0.1:1/v1",
+            depth: 0,
+            yolo: false,
+            ext: &ext,
+        };
+        let r = dispatch_ctx(&mut s, "eco_hola", br#"{"texto":"hola"}"#, Some(&ctx));
+        assert!(r.ok, "{}", r.text);
+        assert!(
+            r.text.contains("ECO:") && r.text.contains("hola"),
+            "{}",
+            r.text
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pre_tool_hook_blocks_only_on_exit_2() {
+        let dir = tmpdir("hook");
+        let mut s = Session::open(&dir).unwrap();
+        let blocked = pre_tool_blocked(
+            &mut s,
+            &["cat >/dev/null; echo prohibido-por-hook; exit 2".into()],
+            "bash",
+            br#"{"command":"ls"}"#,
+        );
+        let b = blocked.expect("exit 2 must block");
+        assert!(
+            !b.ok && b.text.contains("hook blocked bash") && b.text.contains("prohibido-por-hook"),
+            "{}",
+            b.text
+        );
+        assert!(pre_tool_blocked(&mut s, &["exit 0".into()], "bash", b"{}").is_none());
+        // Otro exit (p.ej. 1) no bloquea: protocolo auditado.
+        assert!(pre_tool_blocked(&mut s, &["exit 1".into()], "bash", b"{}").is_none());
+        assert!(pre_tool_blocked(&mut s, &[], "bash", b"{}").is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

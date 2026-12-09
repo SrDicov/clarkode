@@ -95,7 +95,7 @@ impl Permissions {
 }
 
 pub fn is_read_only(tool: &str) -> bool {
-    matches!(tool, "read_file" | "list_dir" | "grep")
+    matches!(tool, "read_file" | "list_dir" | "grep" | "skill")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,6 +162,27 @@ pub struct Config {
     pub profiles: BTreeMap<String, Profile>,
     #[serde(default)]
     pub permissions: Option<Permissions>,
+    /// POSIX `pre_tool` hooks: shell commands, JSON on stdin, exit 0 allows,
+    /// exit 2 blocks (stderr goes to the model), anything else is ignored.
+    #[serde(default)]
+    pub hooks: Option<Hooks>,
+    /// Executable plugins: `--describe` advertises tools, then one JSON
+    /// object on stdin per call. Project entries append to global ones.
+    #[serde(default)]
+    pub plugins: Vec<PluginCfg>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Hooks {
+    #[serde(default)]
+    pub pre_tool: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PluginCfg {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
 }
 
 fn global_path() -> Option<PathBuf> {
@@ -213,6 +234,13 @@ pub fn load() -> Result<Config> {
         if local.permissions.is_some() {
             cfg.permissions = local.permissions;
         }
+        if let Some(mut hooks) = local.hooks {
+            cfg.hooks
+                .get_or_insert_with(Hooks::default)
+                .pre_tool
+                .append(&mut hooks.pre_tool);
+        }
+        cfg.plugins.extend(local.plugins);
     }
     Ok(cfg)
 }
@@ -255,6 +283,13 @@ impl Config {
 
     pub fn permissions(&self) -> Permissions {
         self.permissions.clone().unwrap_or_default()
+    }
+
+    pub fn pre_tool_hooks(&self) -> Vec<String> {
+        self.hooks
+            .as_ref()
+            .map(|h| h.pre_tool.clone())
+            .unwrap_or_default()
     }
 }
 

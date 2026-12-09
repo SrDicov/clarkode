@@ -63,7 +63,7 @@ fn sessions_root() -> PathBuf {
 
 #[cfg(feature = "tls")]
 const SYSTEM_PROMPT: &str = "You are Clarkode, a minimal coding agent in the user's terminal. \
-You have tools: bash, read_file, list_dir, grep, write_file, edit_file, subagent. Use subagent for one self-contained side task (isolated child, fresh session, same endpoint); it cannot nest. Work in the current directory. \
+You have tools: bash, read_file, list_dir, grep, write_file, edit_file, skill, subagent. Use subagent for one self-contained side task (isolated child, fresh session, same endpoint); it cannot nest. Work in the current directory. \
 Inspect before editing; prefer small verifiable steps; verify with bash after changes. \
 Never invent file contents. If a tool fails, read the error and adapt. \
 Answer in the user's language, concise.";
@@ -640,6 +640,9 @@ struct Agent {
     supports_vision: Option<bool>,
     supports_effort: bool,
     goal: Option<String>,
+    ext: tools::Ext,
+    tools_json: Box<[u8]>,
+    pre_tool_hooks: Vec<String>,
 }
 
 #[cfg(feature = "tls")]
@@ -687,6 +690,28 @@ impl Agent {
             deepseek::validate_model(&model)?;
         }
         let session = Session::open(session)?;
+        // Extensions are discovered and frozen here, once per session open:
+        // skills index rides the system prompt, plugin tools ride
+        // tools_json. Neither mutates afterwards (cache prefix stability).
+        let pre_tool_hooks = cfg.pre_tool_hooks();
+        let ext = {
+            let skills = tools::discover_skills_in(&tools::skill_roots());
+            let specs: Vec<tools::PluginSpec> = cfg
+                .plugins
+                .iter()
+                .map(|pl| tools::PluginSpec {
+                    command: pl.command.clone(),
+                    args: pl.args.clone(),
+                })
+                .collect();
+            let (plugin_tools, skipped) = tools::discover_plugins(&session.dir, &specs);
+            tools::Ext {
+                skills,
+                plugin_tools,
+                skipped_plugins: skipped,
+            }
+        };
+        let tools_json: Box<[u8]> = tools::tools_json_for(&ext).into_boxed_slice();
         let mut system = SYSTEM_PROMPT.to_string();
         let extra = match system_file {
             Some(p) => Some(std::fs::read_to_string(p)?),
@@ -701,6 +726,13 @@ impl Agent {
             }
             system.push_str("\n\n");
             system.push_str(&extra);
+        }
+        if !ext.skills.is_empty() {
+            system.push_str("\n\nAvailable skills (tool `skill` loads one by name):");
+            for s in &ext.skills {
+                let desc: String = s.description.chars().take(120).collect();
+                system.push_str(&format!("\n- {}: {}", s.name, desc.trim()));
+            }
         }
         if let Some(g) = &goal {
             system.push_str("\n\nGoal: ");
@@ -737,6 +769,9 @@ impl Agent {
             supports_vision,
             supports_effort,
             goal,
+            ext,
+            tools_json,
+            pre_tool_hooks,
         })
     }
 
@@ -831,6 +866,31 @@ impl Agent {
         );
         if self.yolo {
             out.push_str("\n  --yolo: activo (todo allow)");
+        }
+        if !self.pre_tool_hooks.is_empty() {
+            out.push_str(&format!(
+                "\n  hooks pre_tool: {}",
+                self.pre_tool_hooks.join(", ")
+            ));
+        }
+        if !self.ext.skills.is_empty() {
+            let names: Vec<&str> = self.ext.skills.iter().map(|s| s.name.as_str()).collect();
+            out.push_str(&format!("\n  skills: {}", names.join(", ")));
+        }
+        if !self.ext.plugin_tools.is_empty() {
+            let names: Vec<&str> = self
+                .ext
+                .plugin_tools
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect();
+            out.push_str(&format!("\n  plugin tools: {}", names.join(", ")));
+        }
+        if self.ext.skipped_plugins > 0 {
+            out.push_str(&format!(
+                "\n  plugins omitidos: {}",
+                self.ext.skipped_plugins
+            ));
         }
         out
     }
@@ -1141,6 +1201,13 @@ impl Agent {
                                    edit_file and subagent are disabled; use read_file, list_dir or grep, or /plan off"
                                 .into(),
                         }
+                    } else if let Some(blocked) = tools::pre_tool_blocked(
+                        &mut self.session,
+                        &self.pre_tool_hooks,
+                        &call.name,
+                        &call.arguments,
+                    ) {
+                        blocked
                     } else if let Some(denied) =
                         self.permission_denied(&call.name, &call.arguments, sink)
                     {
@@ -1152,6 +1219,7 @@ impl Agent {
                             base_url: &self.base_url,
                             depth: self.depth,
                             yolo: self.yolo,
+                            ext: &self.ext,
                         };
                         tools::dispatch_ctx(
                             &mut self.session,
@@ -1191,7 +1259,7 @@ impl Agent {
         let len = deepseek::request_len_opt(
             &self.system_json,
             &self.session.messages,
-            tools::TOOLS_JSON,
+            &self.tools_json,
             &self.model,
             self.effort_opt(),
         );
@@ -1213,6 +1281,7 @@ impl Agent {
             &self.api_key,
             &self.system_json,
             &self.session.messages,
+            &self.tools_json,
             &self.model,
             self.effort_opt(),
             content_length,
@@ -1278,6 +1347,7 @@ fn exchange<S: std::io::Read + std::io::Write>(
     api_key: &str,
     system_json: &[u8],
     messages: &[StoredMessage],
+    tools_json: &[u8],
     model: &str,
     effort: Option<Effort>,
     content_length: u64,
@@ -1299,7 +1369,7 @@ fn exchange<S: std::io::Read + std::io::Write>(
         &mut stream,
         system_json,
         messages,
-        tools::TOOLS_JSON,
+        tools_json,
         model,
         effort,
     )?;
@@ -2250,6 +2320,7 @@ mod tests {
                 "test-key",
                 system,
                 &session.messages,
+                tools::TOOLS_JSON,
                 MODEL_FLASH,
                 Some(Effort::High),
                 len,
@@ -2440,6 +2511,7 @@ mod tests {
                     "k",
                     b"{}",
                     &[],
+                    tools::TOOLS_JSON,
                     MODEL_FLASH,
                     Some(Effort::High),
                     len,
