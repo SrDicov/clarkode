@@ -14,7 +14,7 @@ use crate::{Agent, AgentEvent};
 
 const MAX_DISPLAY_LINES: usize = 4000;
 
-const HELP: &str = "\n/help  /model <flash|pro>  /effort <none|low|high|max>  /status\n/plan [on|off|toggle]  /session [list|<nombre>|new <nombre>]  /rename <viejo> <nuevo>\n/undo  /compact  /clear  /exit\natajos: Enter envía · Ctrl-C cancela · PgUp/PgDn scroll · ↑/↓ historial · Ctrl-U/W borra · Ctrl-D sale";
+const HELP: &str = "\n/help  /model <flash|pro>  /effort <none|low|high|max>  /status\n/plan [on|off|toggle]  /session [list|<nombre>|new <nombre>]  /rename <viejo> <nuevo>  /models\n/undo  /compact  /clear  /exit\natajos: Enter envía · Ctrl-C cancela · PgUp/PgDn scroll · ↑/↓ historial · Ctrl-U/W borra · Ctrl-D sale";
 const SCROLL_STEP: usize = 5;
 /// Bare Esc vs the start of a sequence: how long we wait for more bytes.
 const ESC_WAIT: Duration = Duration::from_millis(20);
@@ -754,6 +754,7 @@ pub enum Command {
     Status,
     Plan(Option<String>),
     Session(Option<String>),
+    Models,
     Rename(Option<String>),
     Undo,
     Compact,
@@ -784,6 +785,7 @@ pub fn parse_command(input: &str) -> Result<Command> {
         } else {
             Some(rest.to_string())
         }),
+        "models" => Command::Models,
         "rename" => Command::Rename(if rest.is_empty() {
             None
         } else {
@@ -810,6 +812,7 @@ pub trait CommandHost {
     fn status(&self) -> String;
     fn plan_mode(&self) -> bool;
     fn set_plan_mode(&mut self, on: bool);
+    fn models(&self) -> Result<String>;
     fn session_list(&self) -> Result<String>;
     fn switch_session(&mut self, name: Option<&str>) -> Result<String>;
     fn new_session(&mut self, name: &str) -> Result<String>;
@@ -840,6 +843,9 @@ impl CommandHost for Agent {
     }
     fn set_plan_mode(&mut self, on: bool) {
         Agent::set_plan_mode(self, on);
+    }
+    fn models(&self) -> Result<String> {
+        Agent::models(self)
     }
     fn session_list(&self) -> Result<String> {
         Agent::session_list(self)
@@ -906,6 +912,7 @@ pub fn execute_command(
                 "bad plan arg {other}; use on|off|toggle"
             ))),
         },
+        Command::Models => host.models(),
         Command::Session(arg) => match arg.as_deref() {
             None | Some("list") => host.session_list(),
             Some(rest) if rest.starts_with("new ") => host.new_session(rest[4..].trim()),
@@ -1452,6 +1459,9 @@ mod tests {
         fn set_plan_mode(&mut self, on: bool) {
             self.plan = on;
         }
+        fn models(&self) -> Result<String> {
+            Ok("modelos:\n* deepseek-flash · ctx 1.0M · tools".into())
+        }
         fn session_list(&self) -> Result<String> {
             Ok("sesiones:\n  default [actual]\n  otra [locked]".into())
         }
@@ -1521,6 +1531,7 @@ mod tests {
             parse_command("session new trabajo").unwrap(),
             Command::Session(Some("new trabajo".into()))
         );
+        assert_eq!(parse_command("models").unwrap(), Command::Models);
         assert_eq!(parse_command("rename").unwrap(), Command::Rename(None));
         assert_eq!(
             parse_command("rename vieja nueva").unwrap(),
@@ -1575,6 +1586,8 @@ mod tests {
         let (_, out) = run_cmd("session new otro", &mut host);
         assert!(out.contains("sesión nueva: otro"), "{out}");
 
+        let (_, out) = run_cmd("models", &mut host);
+        assert!(out.contains("deepseek-flash"), "{out}");
         let (_, out) = run_cmd("rename vieja nueva", &mut host);
         assert!(out.contains("renombrada a nueva"), "{out}");
         let (_, out) = run_cmd("rename sola", &mut host);

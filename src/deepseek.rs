@@ -188,7 +188,12 @@ impl<R: Read> SseReader<R> {
                         self.cap = n;
                         break;
                     }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                        if crate::transport::cancelled() {
+                            return Err(Error::Cancelled);
+                        }
+                        continue;
+                    }
                     Err(e) => return Err(e.into()),
                 }
             }
@@ -229,6 +234,12 @@ impl<R: Read> SseReader<R> {
                 }
             } else if field == b"event" {
                 self.event.extend_from_slice(value);
+                if self.event.len() > MAX_SSE_EVENT {
+                    return Err(Error::Cap {
+                        what: "sse event",
+                        limit: MAX_SSE_EVENT,
+                    });
+                }
             }
             false
         };
@@ -919,6 +930,43 @@ mod tests {
             let mut r = SseReader::new(io::Cursor::new(input));
             while let Ok(Some(_)) = r.next_event() {}
         }
+    }
+
+    #[test]
+    fn sse_event_field_is_capped() {
+        let mut input = Vec::new();
+        // The payload, not the raw stream, is what is capped.
+        for _ in 0..(MAX_SSE_EVENT / 1020 + 2) {
+            input.extend_from_slice(b"event: ");
+            input.extend(std::iter::repeat_n(b'x', 1020));
+            input.push(b'\n');
+        }
+        input.push(b'\n');
+        let mut r = SseReader::new(io::Cursor::new(input));
+        match r.next_event() {
+            Err(Error::Cap {
+                what: "sse event", ..
+            }) => {}
+            other => panic!("expected an event cap, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sse_retries_on_eintr_then_reads() {
+        struct EintrOnce(bool);
+        impl Read for EintrOnce {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if !self.0 {
+                    self.0 = true;
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                out[..5].copy_from_slice(b"data:");
+                Ok(5)
+            }
+        }
+        let mut r = SseReader::new(EintrOnce(false));
+        // The retry consumed the interruption; the next bytes are still read.
+        assert_eq!(r.byte().unwrap(), Some(b'd'));
     }
 
     #[test]

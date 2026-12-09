@@ -642,6 +642,22 @@ impl Agent {
         self.plan_mode = on;
     }
 
+    fn models(&self) -> Result<String> {
+        let models = fetch_models(&self.base, &self.api_key)?;
+        let mut out = format!(
+            "modelos en {}://{}:{}{}:",
+            self.base.scheme(),
+            self.base.host,
+            self.base.port,
+            self.base.endpoint("/models")
+        );
+        for m in &models {
+            out.push('\n');
+            out.push_str(&m.line(m.id == self.model));
+        }
+        Ok(out)
+    }
+
     fn session_list(&self) -> Result<String> {
         let mut rows = vec![("default".to_string(), session_dir(None))];
         let root = sessions_root();
@@ -1149,17 +1165,122 @@ fn doctor_cmd(_args: &[String]) -> Result<()> {
     ))
 }
 
-/// Parse an OpenAI-style model listing: `{"data":[{"id":"..."}]}`.
+/// One entry of `GET /models`, with the metadata providers commonly send.
 #[cfg(feature = "tls")]
-fn parse_models(body: &[u8]) -> Result<Vec<String>> {
+#[derive(Debug, PartialEq, Eq)]
+struct ModelInfo {
+    id: String,
+    context: Option<u64>,
+    max_output: Option<u64>,
+    input: Vec<String>,
+    reasoning: bool,
+    tools: bool,
+}
+
+#[cfg(feature = "tls")]
+fn num(v: &serde_json::Value, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|k| v[k].as_u64())
+}
+
+#[cfg(feature = "tls")]
+fn parse_models(body: &[u8]) -> Result<Vec<ModelInfo>> {
     let v: serde_json::Value = serde_json::from_slice(body)?;
-    let ids = v["data"]
+    let data = v["data"]
         .as_array()
-        .ok_or_else(|| Error::Protocol("model listing without data array".into()))?
+        .ok_or_else(|| Error::Protocol("model listing without data array".into()))?;
+    let mut out: Vec<ModelInfo> = data
         .iter()
-        .filter_map(|m| m["id"].as_str().map(str::to_string))
+        .filter_map(|m| {
+            let id = m["id"].as_str()?.to_string();
+            let meta = &m["metadata"];
+            let pick = |keys: &[&str]| num(m, keys).or_else(|| num(meta, keys));
+            let input = m["input_modalities"]
+                .as_array()
+                .or_else(|| meta["input_modalities"].as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(ModelInfo {
+                id,
+                context: pick(&["context_length", "context_window"]),
+                max_output: pick(&["max_output"]),
+                input,
+                reasoning: m["reasoning"]
+                    .as_bool()
+                    .or(meta["reasoning"].as_bool())
+                    .unwrap_or(false),
+                tools: m["tool_call"]
+                    .as_bool()
+                    .or(meta["tool_call"].as_bool())
+                    .unwrap_or(false),
+            })
+        })
         .collect();
-    Ok(ids)
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(out)
+}
+
+#[cfg(feature = "tls")]
+fn fmt_count(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1e6)
+    } else if n >= 1_000 {
+        format!("{:.0}k", n as f64 / 1e3)
+    } else {
+        n.to_string()
+    }
+}
+
+#[cfg(feature = "tls")]
+impl ModelInfo {
+    fn line(&self, current: bool) -> String {
+        let mut s = format!("{}{}", if current { "* " } else { "  " }, self.id);
+        if let Some(c) = self.context {
+            s.push_str(&format!(" · ctx {}", fmt_count(c)));
+        }
+        if let Some(o) = self.max_output {
+            s.push_str(&format!(" · out {}", fmt_count(o)));
+        }
+        if !self.input.is_empty() {
+            s.push_str(&format!(" · {}", self.input.join(",")));
+        }
+        if self.reasoning {
+            s.push_str(" · reasoning");
+        }
+        if self.tools {
+            s.push_str(" · tools");
+        }
+        s
+    }
+}
+
+/// Fetch and format the endpoint's model list.
+#[cfg(feature = "tls")]
+fn fetch_models(base: &BaseUrl, api_key: &str) -> Result<Vec<ModelInfo>> {
+    let mut stream = connect_stream(base)?;
+    transport::write_head(
+        &mut stream,
+        "GET",
+        &base.host,
+        &base.endpoint("/models"),
+        api_key,
+        None,
+    )?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream);
+    let head = transport::read_head(&mut reader)?;
+    let mut body = transport::Body::new(&mut reader, &head);
+    let text = transport::read_body_capped(&mut body, 256 * 1024)?;
+    if head.status != 200 {
+        return Err(Error::Http {
+            status: head.status,
+            body: String::from_utf8_lossy(&text).into_owned(),
+        });
+    }
+    parse_models(&text)
 }
 
 #[cfg(feature = "tls")]
@@ -1185,29 +1306,10 @@ fn models_cmd(args: &[String]) -> Result<()> {
     let base = parse_base_url(&url)?;
     let api_key = std::env::var("DEEPSEEK_API_KEY")
         .map_err(|_| Error::Config("DEEPSEEK_API_KEY is not set".into()))?;
-    let mut stream = connect_stream(&base)?;
-    transport::write_head(
-        &mut stream,
-        "GET",
-        &base.host,
-        &base.endpoint("/models"),
-        &api_key,
-        None,
-    )?;
-    stream.flush()?;
-    let mut reader = BufReader::new(stream);
-    let head = transport::read_head(&mut reader)?;
-    let mut body = transport::Body::new(&mut reader, &head);
-    let text = transport::read_body_capped(&mut body, 256 * 1024)?;
-    if head.status != 200 {
-        return Err(Error::Http {
-            status: head.status,
-            body: String::from_utf8_lossy(&text).into_owned(),
-        });
-    }
-    let models = parse_models(&text)?;
-    for id in &models {
-        println!("{id}");
+    let models = fetch_models(&base, &api_key)?;
+    let current = default_model();
+    for m in &models {
+        println!("{}", m.line(m.id == current));
     }
     eprintln!(
         "{} modelos en {}://{}:{}{}",
@@ -1345,7 +1447,9 @@ fn repl() -> Result<()> {
         if text == "/exit" || text == "/quit" {
             break;
         }
-        agent.user_turn(text, None, &mut sink)?;
+        if let Err(e) = agent.user_turn(text, None, &mut sink) {
+            eprintln!("clarkode: {e}");
+        }
     }
     Ok(())
 }
@@ -1510,6 +1614,37 @@ mod tests {
             Err(Error::Config(_))
         ));
         std::fs::remove_file(&img).ok();
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn model_listing_parses_metadata() {
+        let body = br#"{"data":[
+          {"id":"b-model","context_length":262144,"max_output":32000,"reasoning":false,
+           "tool_call":true,"metadata":{"input_modalities":["text"]}},
+          {"id":"a-model","context_window":4096,"metadata":{"context_window":4096,
+           "max_output":1000,"reasoning":true,"input_modalities":["text","image"]}},
+          {"no_id":true}
+        ]}"#;
+        let models = parse_models(body).unwrap();
+        assert_eq!(models.len(), 2, "entries without id are skipped");
+        assert_eq!(models[0].id, "a-model", "sorted");
+        assert_eq!(models[0].context, Some(4096));
+        assert_eq!(models[0].max_output, Some(1000));
+        assert_eq!(models[0].input, ["text", "image"]);
+        assert!(models[0].reasoning);
+        assert!(!models[0].tools);
+        assert_eq!(models[1].id, "b-model");
+        assert!(models[1].tools);
+        let line = models[0].line(true);
+        assert!(line.starts_with("* a-model"), "{line}");
+        assert!(line.contains("ctx 4k"), "{line}");
+        assert!(line.contains("text,image"), "{line}");
+        assert!(parse_models(br#"{"data":[]}"#).unwrap().is_empty());
+        assert!(parse_models(br#"{"nope":1}"#).is_err());
+        assert_eq!(fmt_count(4_194_304), "4.2M");
+        assert_eq!(fmt_count(262_144), "262k");
+        assert_eq!(fmt_count(999), "999");
     }
 
     #[cfg(feature = "tls")]
