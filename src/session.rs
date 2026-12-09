@@ -40,6 +40,12 @@ struct UsageLine {
     cost: f64,
 }
 
+fn usage_line(input: u64, out: u64, hit: u64, miss: u64, cost: f64) -> String {
+    format!(
+        "{{\"seq\":0,\"kind\":\"usage\",\"in\":{input},\"out\":{out},\"hit\":{hit},\"miss\":{miss},\"cost\":{cost:.9}}}\n"
+    )
+}
+
 /// Sum every usage record in the log. Metrics are not correctness-critical:
 /// an unparsable line is skipped instead of failing the session.
 fn replay_usage(path: &Path) -> UsageTotals {
@@ -402,6 +408,19 @@ impl Session {
                 f.write_all(&line)?;
                 f.write_all(b"\n")?;
             }
+            // Usage lines are not messages: rewrite the totals as one line so
+            // the session cost survives compaction and restart.
+            let u = self.usage;
+            f.write_all(
+                usage_line(
+                    u.in_tokens,
+                    u.out_tokens,
+                    u.cache_hit,
+                    u.cache_miss,
+                    u.cost_usd,
+                )
+                .as_bytes(),
+            )?;
             f.sync_all()?;
         }
         std::fs::rename(&tmp, &path)?;
@@ -445,9 +464,12 @@ impl Session {
         } else {
             u.prompt_tokens
         };
-        let line = format!(
-            "{{\"seq\":0,\"kind\":\"usage\",\"in\":{input},\"out\":{},\"hit\":{},\"miss\":{},\"cost\":{cost_usd:.9}}}\n",
-            u.completion_tokens, u.cache_hit, u.cache_miss
+        let line = usage_line(
+            input as u64,
+            u.completion_tokens as u64,
+            u.cache_hit as u64,
+            u.cache_miss as u64,
+            cost_usd,
         );
         self.log.write_all(line.as_bytes())?;
         self.usage.in_tokens += input as u64;
@@ -575,32 +597,36 @@ impl Session {
     }
 
     fn evict(&mut self) -> Result<()> {
-        loop {
+        if self.results_bytes <= self.results_budget {
+            return Ok(());
+        }
+        let mut files: Vec<(u64, u64)> = Vec::new();
+        for entry in std::fs::read_dir(self.dir.join(RESULTS_DIR))? {
+            let entry = entry?;
+            if let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.strip_suffix(".txt"))
+                .and_then(|n| n.parse::<u64>().ok())
+            {
+                files.push((id, entry.metadata()?.len()));
+            }
+        }
+        files.sort_unstable();
+        for (id, size) in files {
             if self.results_bytes <= self.results_budget {
-                return Ok(());
+                break;
             }
-            let mut files: Vec<(u64, u64)> = Vec::new();
-            for entry in std::fs::read_dir(self.dir.join(RESULTS_DIR))? {
-                let entry = entry?;
-                if let Some(id) = entry
-                    .file_name()
-                    .to_str()
-                    .and_then(|n| n.strip_suffix(".txt"))
-                    .and_then(|n| n.parse::<u64>().ok())
-                {
-                    files.push((id, entry.metadata()?.len()));
-                }
-            }
-            files.sort_unstable();
             // ponytail: a single result larger than the budget is kept whole;
             // upgrade by splitting it into budget-sized chunks or rejecting it
             // at the tool boundary before storing.
-            let Some(&(id, size)) = files.iter().find(|(id, _)| *id + 1 < self.next_result) else {
-                return Ok(());
-            };
+            if id + 1 >= self.next_result {
+                continue;
+            }
             std::fs::remove_file(self.result_path(id))?;
             self.results_bytes = self.results_bytes.saturating_sub(size);
         }
+        Ok(())
     }
 }
 
@@ -763,6 +789,10 @@ mod tests {
             let mut s = Session::open(&dir).unwrap();
             s.record_usage(&u, 0.000_25).unwrap();
             s.record_usage(&u, 0.000_25).unwrap();
+            s.append(msg(Role::User, b"uno")).unwrap();
+            s.append(msg(Role::User, b"dos")).unwrap();
+            let keep = s.messages.last().unwrap().seq;
+            assert_eq!(s.compact(keep).unwrap(), 1, "messages dropped");
             s.sync().unwrap();
         }
         let s = Session::open(&dir).unwrap();

@@ -95,8 +95,10 @@ pub fn wait_fd(fd: RawFd, events: i16, timeout: Duration) -> io::Result<()> {
         },
     ];
     let nfds = if cancel_fd != NO_FD { 2 } else { 1 };
+    let deadline = std::time::Instant::now() + timeout;
     loop {
-        let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let ms = left.as_millis().min(i32::MAX as u128) as i32;
         // SAFETY: fds is a valid array of nfds pollfd entries for the call.
         let n = unsafe { libc::poll(fds.as_mut_ptr(), nfds, ms) };
         if n < 0 {
@@ -127,6 +129,7 @@ pub fn wait_fd(fd: RawFd, events: i16, timeout: Duration) -> io::Result<()> {
 // HTTP/1.1
 
 #[cfg(feature = "tls")]
+#[derive(Debug)]
 pub struct Head {
     pub status: u16,
     pub content_type: Option<String>,
@@ -198,21 +201,33 @@ const MAX_HEAD_LINE: usize = 8 * 1024;
 const MAX_HEAD: usize = 64 * 1024;
 
 #[cfg(feature = "tls")]
+/// Read one line, refusing to buffer more than `max` bytes. `read_until`
+/// would grow the whole line first, so the cap has to be applied per fill.
 fn read_line_capped<R: BufRead>(r: &mut R, out: &mut Vec<u8>, max: usize) -> io::Result<()> {
-    let n = r.read_until(b'\n', out)?;
-    if n == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "connection closed while reading http head",
-        ));
+    loop {
+        let buf = r.fill_buf()?;
+        if buf.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed while reading http head",
+            ));
+        }
+        let (take, done) = match buf.iter().position(|&b| b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (buf.len(), false),
+        };
+        if out.len() + take > max {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "http line too long",
+            ));
+        }
+        out.extend_from_slice(&buf[..take]);
+        r.consume(take);
+        if done {
+            return Ok(());
+        }
     }
-    if out.len() > max {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "http line too long",
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(feature = "tls")]
@@ -331,7 +346,7 @@ impl<R: BufRead> Read for Body<'_, R> {
             Mode::Chunked => {
                 if self.left == 0 {
                     let mut line = Vec::new();
-                    self.r.read_until(b'\n', &mut line)?;
+                    read_line_capped(&mut self.r, &mut line, MAX_HEAD_LINE)?;
                     let text = String::from_utf8_lossy(&line);
                     let size_text = text.trim().split(';').next().unwrap_or("");
                     let size = usize::from_str_radix(size_text, 16).map_err(|_| {
@@ -340,8 +355,8 @@ impl<R: BufRead> Read for Body<'_, R> {
                     if size == 0 {
                         loop {
                             let mut t = Vec::new();
-                            self.r.read_until(b'\n', &mut t)?;
-                            if t == b"\r\n" || t == b"\n" || t.is_empty() {
+                            read_line_capped(&mut self.r, &mut t, MAX_HEAD_LINE)?;
+                            if t == b"\r\n" || t == b"\n" {
                                 break;
                             }
                         }
@@ -591,6 +606,25 @@ mod tests {
     }
 
     #[cfg(feature = "tls")]
+    #[test]
+    fn oversized_lines_are_rejected() {
+        let mut raw = b"HTTP/1.1 200 OK\r\nX-Big: ".to_vec();
+        raw.extend(std::iter::repeat_n(b'a', 100 * 1024));
+        raw.extend_from_slice(b"\r\n\r\n");
+        let mut r = Cursor::new(raw);
+        let e = read_head(&mut r).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+
+        let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        raw.extend(std::iter::repeat_n(b'f', 100 * 1024));
+        let mut r = Cursor::new(raw);
+        let h = read_head(&mut r).unwrap();
+        let mut body = Body::new(&mut r, &h);
+        let mut out = Vec::new();
+        let e = body.read_to_end(&mut out).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    }
+
     #[test]
     fn chunked_edge_cases() {
         // extension after the size

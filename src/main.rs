@@ -96,6 +96,9 @@ const RETRY_POLL: Duration = Duration::from_millis(10);
 /// Buffer for the request head + streamed body before it hits the socket.
 #[cfg(feature = "tls")]
 const WRITE_BUF: usize = 8192;
+/// A model listing is a small request: never hang the TUI on it.
+#[cfg(feature = "tls")]
+const MODELS_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn main() {
     if let Err(e) = run() {
@@ -280,82 +283,83 @@ fn parse_model(s: &str) -> Result<String> {
     Ok(m.to_string())
 }
 
+/// Flags shared by every CLI command. `parse_flags` rejects anything the
+/// command does not accept, so the four commands cannot drift apart.
 #[cfg(feature = "tls")]
-fn parse_ask(args: &[String]) -> Result<AskArgs> {
-    let mut effort = Effort::High;
-    let mut image = None;
-    let mut session = None;
-    let mut system_file = None;
-    let mut base_url = None;
-    let mut model = default_model();
-    let mut words = Vec::new();
+#[derive(Default)]
+struct CliArgs {
+    base_url: Option<String>,
+    model: Option<String>,
+    effort: Option<Effort>,
+    session: Option<String>,
+    system_file: Option<PathBuf>,
+    image: Option<PathBuf>,
+    words: Vec<String>,
+}
+
+#[cfg(feature = "tls")]
+fn parse_flags(args: &[String], allowed: &[&str]) -> Result<CliArgs> {
+    let mut out = CliArgs::default();
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        let flag = args[i].as_str();
+        if !flag.starts_with("--") {
+            out.words.push(flag.to_string());
+            i += 1;
+            continue;
+        }
+        if !allowed.contains(&flag) {
+            return Err(Error::Config(format!("unknown option {flag}")));
+        }
+        i += 1;
+        let value = args
+            .get(i)
+            .ok_or_else(|| Error::Config(format!("{flag} needs a value")))?;
+        match flag {
+            "--base-url" => out.base_url = Some(value.clone()),
+            "--model" => out.model = Some(parse_model(value)?),
             "--effort" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| Error::Config("--effort needs a value".into()))?;
-                effort = Effort::parse(v).ok_or_else(|| {
-                    Error::Config(format!("bad effort {v}; use none|low|high|max"))
-                })?;
+                out.effort = Some(Effort::parse(value).ok_or_else(|| {
+                    Error::Config(format!("bad effort {value}; use none|low|high|max"))
+                })?)
             }
             "--session" => {
-                i += 1;
-                let name = args
-                    .get(i)
-                    .ok_or_else(|| Error::Config("--session needs a name".into()))?;
-                validate_session_name(name)?;
-                session = Some(name.clone());
+                validate_session_name(value)?;
+                out.session = Some(value.clone());
             }
-            "--system-file" => {
-                i += 1;
-                system_file =
-                    Some(PathBuf::from(args.get(i).ok_or_else(|| {
-                        Error::Config("--system-file needs a path".into())
-                    })?));
-            }
-            "--base-url" => {
-                i += 1;
-                base_url = Some(
-                    args.get(i)
-                        .ok_or_else(|| Error::Config("--base-url needs a value".into()))?
-                        .clone(),
-                );
-            }
-            "--image" => {
-                i += 1;
-                image =
-                    Some(PathBuf::from(args.get(i).ok_or_else(|| {
-                        Error::Config("--image needs a path".into())
-                    })?));
-            }
-            "--model" => {
-                i += 1;
-                model = parse_model(
-                    args.get(i)
-                        .ok_or_else(|| Error::Config("--model needs a value".into()))?,
-                )?;
-            }
-            s if s.starts_with("--") => {
-                return Err(Error::Config(format!("unknown option {s}")));
-            }
-            s => words.push(s.to_string()),
+            "--system-file" => out.system_file = Some(PathBuf::from(value)),
+            "--image" => out.image = Some(PathBuf::from(value)),
+            _ => {}
         }
         i += 1;
     }
-    if words.is_empty() {
+    Ok(out)
+}
+
+#[cfg(feature = "tls")]
+fn parse_ask(args: &[String]) -> Result<AskArgs> {
+    let a = parse_flags(
+        args,
+        &[
+            "--effort",
+            "--session",
+            "--system-file",
+            "--image",
+            "--model",
+            "--base-url",
+        ],
+    )?;
+    if a.words.is_empty() {
         return Err(Error::Config("ask needs a prompt".into()));
     }
     Ok(AskArgs {
-        prompt: words.join(" "),
-        effort,
-        image,
-        model,
-        session,
-        system_file,
-        base_url,
+        prompt: a.words.join(" "),
+        effort: a.effort.unwrap_or(Effort::High),
+        image: a.image,
+        model: a.model.unwrap_or_else(default_model),
+        session: a.session,
+        system_file: a.system_file,
+        base_url: a.base_url,
     })
 }
 
@@ -469,14 +473,18 @@ impl std::io::Write for Conn {
 }
 
 #[cfg(feature = "tls")]
-fn connect_stream(base: &BaseUrl) -> std::io::Result<Conn> {
+fn connect_stream_with(base: &BaseUrl, idle: Duration) -> std::io::Result<Conn> {
     if base.tls {
-        transport::TlsStream::connect(&base.host, base.port, CONNECT_TIMEOUT, IDLE_TIMEOUT)
+        transport::TlsStream::connect(&base.host, base.port, CONNECT_TIMEOUT, idle)
             .map(|s| Conn::Tls(Box::new(s)))
     } else {
-        transport::connect_plain(&base.host, base.port, CONNECT_TIMEOUT, IDLE_TIMEOUT)
-            .map(Conn::Plain)
+        transport::connect_plain(&base.host, base.port, CONNECT_TIMEOUT, idle).map(Conn::Plain)
     }
+}
+
+#[cfg(feature = "tls")]
+fn connect_stream(base: &BaseUrl) -> std::io::Result<Conn> {
+    connect_stream_with(base, IDLE_TIMEOUT)
 }
 
 #[cfg(feature = "tls")]
@@ -548,8 +556,6 @@ struct Agent {
     base: BaseUrl,
     api_key: String,
     last_usage: Option<core::Usage>,
-    cache_hit_total: u64,
-    cache_miss_total: u64,
     metrics: core::Metrics,
     plan_mode: bool,
 }
@@ -599,8 +605,6 @@ impl Agent {
             base,
             api_key,
             last_usage: None,
-            cache_hit_total: usage.cache_hit,
-            cache_miss_total: usage.cache_miss,
             metrics: core::Metrics {
                 in_tokens: usage.in_tokens,
                 out_tokens: usage.out_tokens,
@@ -764,8 +768,10 @@ impl Agent {
 
     fn status(&self) -> String {
         let usage = self.last_usage.unwrap_or_default();
-        let total = self.cache_hit_total + self.cache_miss_total;
-        let pct = (self.cache_hit_total * 100).checked_div(total).unwrap_or(0);
+        let total = self.metrics.cache_hit + self.metrics.cache_miss;
+        let pct = (self.metrics.cache_hit * 100)
+            .checked_div(total)
+            .unwrap_or(0);
         format!(
             "model {} · effort {} · plan {} · {} msgs · {:.1}/{:.1} KiB historia · cache sesión {}/{} ({pct}%) · último turno: prompt {} (cache {}/{})",
             self.model,
@@ -774,7 +780,7 @@ impl Agent {
             self.session.messages.len(),
             self.session.history_bytes() as f64 / 1024.0,
             self.session.history_limit() as f64 / 1024.0,
-            self.cache_hit_total,
+            self.metrics.cache_hit,
             total,
             usage.prompt_tokens,
             usage.cache_hit,
@@ -794,8 +800,6 @@ impl Agent {
         self.session.append(msg)?;
         loop {
             let (wire, calls, usage, speed) = self.request(sink)?;
-            self.cache_hit_total += usage.cache_hit as u64;
-            self.cache_miss_total += usage.cache_miss as u64;
             self.last_usage = Some(usage);
             let m = &mut self.metrics;
             m.context_tokens = usage.prompt_tokens;
@@ -1106,32 +1110,13 @@ fn retry_or_fatal(e: std::io::Error) -> Result<Sent> {
 
 #[cfg(feature = "tls")]
 fn doctor_cmd(args: &[String]) -> Result<()> {
-    let mut model = default_model();
-    let mut base_url = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--base-url" => {
-                i += 1;
-                base_url = Some(
-                    args.get(i)
-                        .ok_or_else(|| Error::Config("--base-url needs a value".into()))?
-                        .clone(),
-                );
-            }
-            "--model" => {
-                i += 1;
-                model = parse_model(
-                    args.get(i)
-                        .ok_or_else(|| Error::Config("--model needs a value".into()))?,
-                )?;
-            }
-            other => return Err(Error::Config(format!("unknown doctor option {other}"))),
-        }
-        i += 1;
+    let a = parse_flags(args, &["--base-url", "--model"])?;
+    if let Some(word) = a.words.first() {
+        return Err(Error::Config(format!("unexpected argument {word}")));
     }
     transport::install()?;
-    let url = base_url.unwrap_or_else(base_url_env);
+    let model = a.model.unwrap_or_else(default_model);
+    let url = a.base_url.unwrap_or_else(base_url_env);
     let base = parse_base_url(&url)?;
     if base.is_deepseek() {
         deepseek::validate_model(&model)?;
@@ -1185,9 +1170,13 @@ fn num(v: &serde_json::Value, keys: &[&str]) -> Option<u64> {
 #[cfg(feature = "tls")]
 fn parse_models(body: &[u8]) -> Result<Vec<ModelInfo>> {
     let v: serde_json::Value = serde_json::from_slice(body)?;
-    let data = v["data"]
-        .as_array()
-        .ok_or_else(|| Error::Protocol("model listing without data array".into()))?;
+    // Some providers answer with the array itself instead of {"data":[...]}.
+    let data = match v.as_array() {
+        Some(a) => a,
+        None => v["data"]
+            .as_array()
+            .ok_or_else(|| Error::Protocol("model listing without data array".into()))?,
+    };
     let mut out: Vec<ModelInfo> = data
         .iter()
         .filter_map(|m| {
@@ -1260,7 +1249,7 @@ impl ModelInfo {
 /// Fetch and format the endpoint's model list.
 #[cfg(feature = "tls")]
 fn fetch_models(base: &BaseUrl, api_key: &str) -> Result<Vec<ModelInfo>> {
-    let mut stream = connect_stream(base)?;
+    let mut stream = connect_stream_with(base, MODELS_TIMEOUT)?;
     transport::write_head(
         &mut stream,
         "GET",
@@ -1349,64 +1338,26 @@ fn cli_sink() -> impl FnMut(AgentEvent<'_>) {
 
 #[cfg(feature = "tls")]
 fn tui_cmd(args: &[String]) -> Result<()> {
-    let mut model = default_model();
-    let mut effort = Effort::High;
-    let mut session: Option<String> = None;
-    let mut system_file: Option<PathBuf> = None;
-    let mut base_url: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--base-url" => {
-                i += 1;
-                base_url = Some(
-                    args.get(i)
-                        .ok_or_else(|| Error::Config("--base-url needs a value".into()))?
-                        .clone(),
-                );
-            }
-            "--model" => {
-                i += 1;
-                model = parse_model(
-                    args.get(i)
-                        .ok_or_else(|| Error::Config("--model needs a value".into()))?,
-                )?;
-            }
-            "--effort" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| Error::Config("--effort needs a value".into()))?;
-                effort = Effort::parse(v).ok_or_else(|| {
-                    Error::Config(format!("bad effort {v}; use none|low|high|max"))
-                })?;
-            }
-            "--session" => {
-                i += 1;
-                let name = args
-                    .get(i)
-                    .ok_or_else(|| Error::Config("--session needs a name".into()))?;
-                validate_session_name(name)?;
-                session = Some(name.clone());
-            }
-            "--system-file" => {
-                i += 1;
-                system_file =
-                    Some(PathBuf::from(args.get(i).ok_or_else(|| {
-                        Error::Config("--system-file needs a path".into())
-                    })?));
-            }
-            other => return Err(Error::Config(format!("unknown tui option {other}"))),
-        }
-        i += 1;
+    let a = parse_flags(
+        args,
+        &[
+            "--model",
+            "--effort",
+            "--session",
+            "--system-file",
+            "--base-url",
+        ],
+    )?;
+    if let Some(word) = a.words.first() {
+        return Err(Error::Config(format!("unexpected argument {word}")));
     }
     transport::install()?;
     let mut agent = Agent::new(
-        model,
-        effort,
-        &session_dir(session.as_deref()),
-        system_file.as_deref(),
-        base_url.as_deref(),
+        a.model.unwrap_or_else(default_model),
+        a.effort.unwrap_or(Effort::High),
+        &session_dir(a.session.as_deref()),
+        a.system_file.as_deref(),
+        a.base_url.as_deref(),
     )?;
     tui::run(&mut agent)
 }
@@ -1434,8 +1385,21 @@ fn repl() -> Result<()> {
     let mut sink = cli_sink();
     let stdin = std::io::stdin();
     let mut line = String::new();
-    loop {
+    'prompt: loop {
         eprint!("> ");
+        // Canonical read_line retries EINTR, so wait for input or Ctrl-C first.
+        loop {
+            match transport::wait_fd(0, libc::POLLIN, Duration::from_secs(1)) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    transport::reset_cancel();
+                    eprintln!();
+                    continue 'prompt;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
         line.clear();
         if stdin.read_line(&mut line)? == 0 {
             break;
@@ -1618,6 +1582,52 @@ mod tests {
 
     #[cfg(feature = "tls")]
     #[test]
+    fn flags_parse_once_for_every_command() {
+        let args: Vec<String> = [
+            "--base-url",
+            "http://x:1/v1",
+            "--model",
+            "m",
+            "--effort",
+            "low",
+            "--session",
+            "s",
+            "--system-file",
+            "/tmp/s",
+            "--image",
+            "/tmp/i.png",
+            "hola",
+            "mundo",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let all = parse_flags(
+            &args,
+            &[
+                "--base-url",
+                "--model",
+                "--effort",
+                "--session",
+                "--system-file",
+                "--image",
+            ],
+        )
+        .unwrap();
+        assert_eq!(all.base_url.as_deref(), Some("http://x:1/v1"));
+        assert_eq!(all.model.as_deref(), Some("m"));
+        assert_eq!(all.effort, Some(Effort::Low));
+        assert_eq!(all.session.as_deref(), Some("s"));
+        assert_eq!(all.words, ["hola", "mundo"]);
+        // A command that does not accept a flag rejects it instead of ignoring it.
+        assert!(parse_flags(&args, &["--base-url"]).is_err());
+        assert!(parse_flags(&["--base-url".into()], &["--base-url"]).is_err());
+        assert!(parse_flags(&["--effort".into(), "bogus".into()], &["--effort"]).is_err());
+        assert!(parse_flags(&["--session".into(), "../x".into()], &["--session"]).is_err());
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
     fn model_listing_parses_metadata() {
         let body = br#"{"data":[
           {"id":"b-model","context_length":262144,"max_output":32000,"reasoning":false,
@@ -1641,6 +1651,11 @@ mod tests {
         assert!(line.contains("ctx 4k"), "{line}");
         assert!(line.contains("text,image"), "{line}");
         assert!(parse_models(br#"{"data":[]}"#).unwrap().is_empty());
+        assert_eq!(
+            parse_models(br#"[{"id":"solo"}]"#).unwrap()[0].id,
+            "solo",
+            "bare array"
+        );
         assert!(parse_models(br#"{"nope":1}"#).is_err());
         assert_eq!(fmt_count(4_194_304), "4.2M");
         assert_eq!(fmt_count(262_144), "262k");

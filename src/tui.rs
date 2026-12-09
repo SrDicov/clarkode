@@ -13,6 +13,8 @@ use crate::transport;
 use crate::{Agent, AgentEvent};
 
 const MAX_DISPLAY_LINES: usize = 4000;
+/// Prompts kept for Up/Down; older ones are dropped.
+const MAX_HISTORY: usize = 1000;
 
 const HELP: &str = "\n/help  /model <flash|pro>  /effort <none|low|high|max>  /status\n/plan [on|off|toggle]  /session [list|<nombre>|new <nombre>]  /rename <viejo> <nuevo>  /models\n/undo  /compact  /clear  /exit\natajos: Enter envía · Ctrl-C cancela · PgUp/PgDn scroll · ↑/↓ historial · Ctrl-U/W borra · Ctrl-D sale";
 const SCROLL_STEP: usize = 5;
@@ -234,8 +236,8 @@ pub enum Action {
 
 pub struct Tui {
     header: String,
-    display: Vec<String>,
-    styles: Vec<Style>,
+    display: std::collections::VecDeque<String>,
+    styles: std::collections::VecDeque<Style>,
     stream: String,
     input: Vec<char>,
     cursor: usize,
@@ -254,8 +256,8 @@ impl Tui {
     pub fn new(header: String) -> Tui {
         Tui {
             header,
-            display: Vec::new(),
-            styles: Vec::new(),
+            display: std::collections::VecDeque::new(),
+            styles: std::collections::VecDeque::new(),
             stream: String::new(),
             input: Vec::new(),
             cursor: 0,
@@ -272,10 +274,9 @@ impl Tui {
     }
 
     fn trim_display(&mut self) {
-        let over = self.display.len().saturating_sub(MAX_DISPLAY_LINES);
-        if over > 0 {
-            self.display.drain(..over);
-            self.styles.drain(..over);
+        while self.display.len() > MAX_DISPLAY_LINES {
+            self.display.pop_front();
+            self.styles.pop_front();
         }
     }
 
@@ -286,8 +287,8 @@ impl Tui {
     fn push_line_styled(&mut self, style: Style, s: impl Into<String>) {
         let s = s.into();
         for line in s.split('\n') {
-            self.display.push(line.to_string());
-            self.styles.push(style);
+            self.display.push_back(line.to_string());
+            self.styles.push_back(style);
         }
         self.trim_display();
         self.scroll = 0;
@@ -475,6 +476,9 @@ impl Tui {
     pub fn take_prompt(&mut self) -> String {
         let prompt: String = self.input.iter().collect();
         self.history.push(prompt.clone());
+        if self.history.len() > MAX_HISTORY {
+            self.history.drain(..self.history.len() - MAX_HISTORY);
+        }
         self.hist_idx = None;
         self.input.clear();
         self.cursor = 0;
@@ -608,6 +612,8 @@ impl Tui {
                 out.push_str("\r\n");
             }
         }
+        // Clear below: after a resize the old frame may be taller.
+        out.push_str("\x1b[J");
         let (r, c) = self.cursor(rows, cols);
         out.push_str(&format!("\x1b[{r};{c}H"));
         term.write_all(out.as_bytes())
@@ -1034,6 +1040,9 @@ pub fn run(agent: &mut Agent) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// The pty tests share the global ORIG_TERMIOS; run them one at a time.
+    static TTY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn text(k: Key) -> char {
         match k {
             Key::Char(c) => c,
@@ -1148,6 +1157,7 @@ mod tests {
 
     #[test]
     fn restore_writes_escape_and_restores_termios() {
+        let _serial = TTY_TEST_LOCK.lock().unwrap();
         // SAFETY: plain POSIX pty setup on fds owned by this test.
         let (master, slave) = unsafe {
             let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
@@ -1214,6 +1224,7 @@ mod tests {
 
     #[test]
     fn panic_hook_restores_terminal_on_real_panic() {
+        let _serial = TTY_TEST_LOCK.lock().unwrap();
         // SAFETY: plain POSIX pty setup on fds owned by this test.
         let (master, slave) = unsafe {
             let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
@@ -1333,7 +1344,7 @@ mod tests {
         assert!(text.contains("mundo"), "{text}");
         t.commit_stream();
         assert!(t.stream.is_empty());
-        assert_eq!(t.display.last().unwrap(), "hola mundo largo");
+        assert_eq!(t.display.back().unwrap(), "hola mundo largo");
         assert!(lines(t.visible(10, 6)).join("").contains("mundo"));
     }
 
