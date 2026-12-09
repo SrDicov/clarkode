@@ -13,6 +13,7 @@ use crate::transport;
 use crate::{Agent, AgentEvent};
 
 mod input;
+pub mod markdown;
 mod theme;
 
 use input::{Key, parse_key};
@@ -114,6 +115,42 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
     out
 }
 
+/// Hard-wrap one styled line at `width`, keeping each span's style.
+fn wrap_styled(line: &markdown::StyledLine, width: usize) -> Vec<markdown::StyledLine> {
+    let width = width.max(1);
+    let mut out = Vec::new();
+    let mut cur: Vec<markdown::Span> = Vec::new();
+    let mut cur_w = 0;
+    for span in &line.spans {
+        let mut chunk = String::new();
+        for ch in span.text.chars() {
+            let cw = markdown::char_width(ch);
+            if cur_w > 0 && cur_w + cw > width {
+                if !chunk.is_empty() {
+                    cur.push(markdown::Span {
+                        style: span.style,
+                        text: std::mem::take(&mut chunk),
+                    });
+                }
+                out.push(markdown::StyledLine {
+                    spans: std::mem::take(&mut cur),
+                });
+                cur_w = 0;
+            }
+            chunk.push(ch);
+            cur_w += cw;
+        }
+        if !chunk.is_empty() {
+            cur.push(markdown::Span {
+                style: span.style,
+                text: chunk,
+            });
+        }
+    }
+    out.push(markdown::StyledLine { spans: cur });
+    out
+}
+
 fn truncate(s: &str, width: usize) -> String {
     s.chars().take(width).collect()
 }
@@ -138,8 +175,8 @@ pub enum Action {
 
 pub struct Tui {
     header: String,
-    display: std::collections::VecDeque<String>,
-    styles: std::collections::VecDeque<Style>,
+    display: std::collections::VecDeque<markdown::StyledLine>,
+    cols: usize,
     stream: String,
     input: Vec<char>,
     cursor: usize,
@@ -159,7 +196,7 @@ impl Tui {
         Tui {
             header,
             display: std::collections::VecDeque::new(),
-            styles: std::collections::VecDeque::new(),
+            cols: 80,
             stream: String::new(),
             input: Vec::new(),
             cursor: 0,
@@ -178,7 +215,6 @@ impl Tui {
     fn trim_display(&mut self) {
         while self.display.len() > MAX_DISPLAY_LINES {
             self.display.pop_front();
-            self.styles.pop_front();
         }
     }
 
@@ -189,8 +225,12 @@ impl Tui {
     fn push_line_styled(&mut self, style: Style, s: impl Into<String>) {
         let s = s.into();
         for line in s.split('\n') {
-            self.display.push_back(line.to_string());
-            self.styles.push_back(style);
+            self.display.push_back(markdown::StyledLine {
+                spans: vec![markdown::Span {
+                    style,
+                    text: line.to_string(),
+                }],
+            });
         }
         self.trim_display();
         self.scroll = 0;
@@ -202,7 +242,6 @@ impl Tui {
 
     fn clear_display(&mut self) {
         self.display.clear();
-        self.styles.clear();
         self.stream.clear();
         self.scroll = 0;
     }
@@ -224,7 +263,11 @@ impl Tui {
     pub fn commit_stream(&mut self) {
         if !self.stream.is_empty() {
             let s = std::mem::take(&mut self.stream);
-            self.push_line_styled(Style::Assistant, s);
+            for line in markdown::render(&s, self.cols) {
+                self.display.push_back(line);
+            }
+            self.trim_display();
+            self.scroll = 0;
         }
     }
 
@@ -396,40 +439,44 @@ impl Tui {
         }
     }
 
-    fn visible(&self, height: usize, width: usize) -> Vec<(Style, String)> {
-        let stream: Vec<(Style, String)> = if self.stream.is_empty() {
+    fn visible(&self, height: usize, width: usize) -> Vec<markdown::StyledLine> {
+        let stream: Vec<markdown::StyledLine> = if self.stream.is_empty() {
             Vec::new()
         } else {
             wrap(&self.stream, width)
                 .into_iter()
-                .map(|l| (Style::Assistant, l))
+                .map(|l| markdown::StyledLine {
+                    spans: vec![markdown::Span {
+                        style: Style::Assistant,
+                        text: l,
+                    }],
+                })
                 .collect()
         };
         let want = height + self.scroll;
-        let mut rev: Vec<(Style, String)> = Vec::with_capacity(want);
+        let mut rev: Vec<markdown::StyledLine> = Vec::with_capacity(want);
         for item in stream.iter().rev() {
             if rev.len() >= want {
                 break;
             }
             rev.push(item.clone());
         }
-        for (i, line) in self.display.iter().enumerate().rev() {
+        for line in self.display.iter().rev() {
             if rev.len() >= want {
                 break;
             }
-            let style = self.styles.get(i).copied().unwrap_or(Style::Plain);
-            for l in wrap(line, width).iter().rev() {
+            for l in wrap_styled(line, width).into_iter().rev() {
                 if rev.len() >= want {
                     break;
                 }
-                rev.push((style, l.clone()));
+                rev.push(l);
             }
         }
-        let mut window: Vec<(Style, String)> =
+        let mut window: Vec<markdown::StyledLine> =
             rev.into_iter().skip(self.scroll).take(height).collect();
         window.reverse();
         while window.len() < height {
-            window.insert(0, (Style::Plain, String::new()));
+            window.insert(0, markdown::StyledLine { spans: Vec::new() });
         }
         window
     }
@@ -462,15 +509,21 @@ impl Tui {
     #[cfg(test)]
     fn frame(&self, rows: usize, cols: usize) -> Vec<String> {
         self.frame_styled(rows, cols)
-            .into_iter()
-            .map(|(_, line)| line)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.text.as_str()).collect())
             .collect()
     }
 
-    fn frame_styled(&self, rows: usize, cols: usize) -> Vec<(Style, String)> {
+    fn frame_styled(&self, rows: usize, cols: usize) -> Vec<markdown::StyledLine> {
         let rows = rows.max(3);
         let mut out = Vec::with_capacity(rows);
-        out.push((Style::Plain, truncate(&self.header, cols)));
+        let plain = |s: String| markdown::StyledLine {
+            spans: vec![markdown::Span {
+                style: Style::Plain,
+                text: s,
+            }],
+        };
+        out.push(plain(truncate(&self.header, cols)));
         let height = rows - 3;
         out.extend(self.visible(height, cols));
         let offset = self.input_offset(cols);
@@ -481,8 +534,8 @@ impl Tui {
             .take(cols.saturating_sub(3))
             .collect();
         let mark = if self.plan { "◈ " } else { "› " };
-        out.push((Style::Plain, truncate(&format!("{mark}{input}"), cols)));
-        out.push((Style::Plain, truncate(&self.footer(cols), cols)));
+        out.push(plain(truncate(&format!("{mark}{input}"), cols)));
+        out.push(plain(truncate(&self.footer(cols), cols)));
         out
     }
 
@@ -497,16 +550,25 @@ impl Tui {
         self.refresh_rss();
         let (rows, cols) = term.size();
         let (rows, cols) = (rows as usize, cols as usize);
+        self.cols = cols;
         let frame = self.frame_styled(rows, cols);
         let mut out = String::with_capacity(rows * (cols + 16) + 32);
         out.push_str("\x1b[H");
-        for (i, (style, line)) in frame.iter().enumerate() {
-            let code = if i == 0 { "\x1b[7m" } else { ansi(*style) };
-            if !code.is_empty() {
-                out.push_str(code);
+        for (i, line) in frame.iter().enumerate() {
+            if i == 0 {
+                out.push_str("\x1b[7m");
             }
-            out.push_str(line);
-            if !code.is_empty() {
+            for span in &line.spans {
+                let code = ansi(span.style);
+                if !code.is_empty() {
+                    out.push_str(code);
+                }
+                out.push_str(&span.text);
+                if !code.is_empty() {
+                    out.push_str("\x1b[0m");
+                }
+            }
+            if i == 0 {
                 out.push_str("\x1b[0m");
             }
             out.push_str("\x1b[K");
@@ -1170,8 +1232,12 @@ mod tests {
         }
     }
 
-    fn lines(v: Vec<(Style, String)>) -> Vec<String> {
-        v.into_iter().map(|(_, s)| s).collect()
+    fn joined(l: &markdown::StyledLine) -> String {
+        l.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    fn lines(v: Vec<markdown::StyledLine>) -> Vec<String> {
+        v.iter().map(joined).collect()
     }
 
     #[test]
@@ -1205,7 +1271,7 @@ mod tests {
         assert!(text.contains("mundo"), "{text}");
         t.commit_stream();
         assert!(t.stream.is_empty());
-        assert_eq!(t.display.back().unwrap(), "hola mundo largo");
+        assert_eq!(joined(t.display.back().unwrap()), "hola mundo largo");
         assert!(lines(t.visible(10, 6)).join("").contains("mundo"));
     }
 
@@ -1216,9 +1282,17 @@ mod tests {
         t.push_error("boom");
         let f = t.frame_styled(6, 8);
         // wrapped fragments of a styled line keep the style
-        let user = f.iter().filter(|(s, _)| *s == Style::User).count();
+        let user = f
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .filter(|s| s.style == Style::User)
+            .count();
         assert!(user >= 2, "user line wraps into 2+ fragments: {f:?}");
-        assert!(f.iter().any(|(s, l)| *s == Style::Error && l == "boom"));
+        assert!(f.iter().any(|l| {
+            l.spans
+                .iter()
+                .any(|s| s.style == Style::Error && s.text == "boom")
+        }));
         assert_eq!(ansi(Style::Error), "\x1b[31m");
         assert_eq!(ansi(Style::Assistant), "");
     }
@@ -1278,9 +1352,13 @@ mod tests {
             preview: "ok",
         });
         t.on_event(AgentEvent::TurnDone);
-        assert!(t.display.iter().any(|l| l == "hola "), "{:?}", t.display);
         assert!(
-            t.display.iter().any(|l| l.contains("bash")),
+            t.display.iter().any(|l| joined(l) == "hola"),
+            "{:?}",
+            t.display
+        );
+        assert!(
+            t.display.iter().any(|l| joined(l).contains("bash")),
             "{:?}",
             t.display
         );
