@@ -18,6 +18,11 @@ pub enum Style {
     Quote,
     DiffAdd,
     DiffRemove,
+    /// Truecolor cell: foreground and background set together (half blocks).
+    Cell {
+        fg: (u8, u8, u8),
+        bg: (u8, u8, u8),
+    },
 }
 
 pub fn ansi(style: Style) -> &'static str {
@@ -35,5 +40,27 @@ pub fn ansi(style: Style) -> &'static str {
         Style::Quote => "\x1b[2m",
         Style::DiffAdd => "\x1b[32m",
         Style::DiffRemove => "\x1b[31m",
+        Style::Cell { .. } => "",
+    }
+}
+
+/// Write the escape for `style` into `out`. Returns true when something was
+/// written (the caller then owes a reset).
+pub fn write_style(style: Style, out: &mut String) -> bool {
+    match style {
+        Style::Cell { fg, bg } => {
+            use std::fmt::Write;
+            let _ = write!(
+                out,
+                "\x1b[38;2;{};{};{}m\x1b[48;2;{};{};{}m",
+                fg.0, fg.1, fg.2, bg.0, bg.1, bg.2
+            );
+            true
+        }
+        other => {
+            let code = ansi(other);
+            out.push_str(code);
+            !code.is_empty()
+        }
     }
 }

@@ -14,16 +14,17 @@ use crate::{Agent, AgentEvent};
 
 mod input;
 pub mod markdown;
+pub mod media;
 mod theme;
 
 use input::{Key, Mouse, MouseButton, parse_key};
-use theme::{Style, ansi};
+use theme::Style;
 
 const MAX_DISPLAY_LINES: usize = 4000;
 /// Prompts kept for Up/Down; older ones are dropped.
 const MAX_HISTORY: usize = 1000;
 
-const HELP: &str = "\n/help  /model <flash|pro>  /effort <none|low|high|max>  /status\n/plan [on|off|toggle]  /session [list|<nombre>|new <nombre>]  /rename <viejo> <nuevo>  /models\n/undo  /compact  /clear  /exit\natajos: Enter envía · Ctrl-C cancela · PgUp/PgDn scroll · ↑/↓ historial · Ctrl-U/W borra · Ctrl-D sale";
+const HELP: &str = "\n/help  /model <flash|pro>  /effort <none|low|high|max>  /status\n/plan [on|off|toggle]  /session [list|<nombre>|new <nombre>]  /rename <viejo> <nuevo>  /models  /img <ruta>\n/undo  /compact  /clear  /exit\natajos: Enter envía · Ctrl-C cancela · PgUp/PgDn scroll · ↑/↓ historial · Ctrl-U/W borra · Ctrl-D sale";
 const SCROLL_STEP: usize = 5;
 /// Bare Esc vs the start of a sequence: how long we wait for more bytes.
 const ESC_WAIT: Duration = Duration::from_millis(20);
@@ -360,6 +361,31 @@ impl Tui {
         self.display.clear();
         self.stream.clear();
         self.scroll = 0;
+    }
+
+    /// Paint an image (half blocks) or its metadata card into the transcript.
+    fn show_media(&mut self, path: &str, rows: usize) {
+        if path.trim().is_empty() {
+            self.push_error("uso: /img <ruta>");
+            return;
+        }
+        match media::preview(
+            std::path::Path::new(path.trim()),
+            self.cols,
+            rows.saturating_sub(3),
+        ) {
+            media::Preview::Lines(lines) => {
+                for line in lines {
+                    self.push_block(Block::plain(line));
+                }
+            }
+            media::Preview::Card(card) => self.push_block(Block::plain(markdown::StyledLine {
+                spans: vec![markdown::Span {
+                    style: Style::Dim,
+                    text: card,
+                }],
+            })),
+        }
     }
 
     fn set_plan(&mut self, plan: bool) {
@@ -846,12 +872,9 @@ impl Tui {
                 out.push_str("\x1b[7m");
             }
             for span in &line.spans {
-                let code = ansi(span.style);
-                if !code.is_empty() {
-                    out.push_str(code);
-                }
+                let styled = theme::write_style(span.style, &mut out);
                 out.push_str(&span.text);
-                if !code.is_empty() {
+                if styled {
                     out.push_str("\x1b[0m");
                 }
             }
@@ -1057,6 +1080,7 @@ pub enum Command {
     Plan(Option<String>),
     Session(Option<String>),
     Models,
+    Img(Option<String>),
     Rename(Option<String>),
     Undo,
     Compact,
@@ -1088,6 +1112,11 @@ pub fn parse_command(input: &str) -> Result<Command> {
             Some(rest.to_string())
         }),
         "models" => Command::Models,
+        "img" => Command::Img(if rest.is_empty() {
+            None
+        } else {
+            Some(rest.to_string())
+        }),
         "rename" => Command::Rename(if rest.is_empty() {
             None
         } else {
@@ -1215,6 +1244,7 @@ pub fn execute_command(
             ))),
         },
         Command::Models => host.models(),
+        Command::Img(_) => Err(Error::Config("/img is rendered by the terminal UI".into())),
         Command::Session(arg) => match arg.as_deref() {
             None | Some("list") => host.session_list(),
             Some(rest) if rest.starts_with("new ") => host.new_session(rest[4..].trim()),
@@ -1288,6 +1318,10 @@ pub fn run(agent: &mut Agent) -> Result<()> {
                 tui.push_line_styled(Style::User, format!("› {prompt}"));
                 if let Some(cmd) = prompt.strip_prefix('/') {
                     match parse_command(cmd) {
+                        Ok(Command::Img(path)) => {
+                            let (rows, _) = term.size();
+                            tui.show_media(path.as_deref().unwrap_or(""), rows as usize);
+                        }
                         Ok(cmd) => {
                             let mut out = String::new();
                             let quit = execute_command(cmd, agent, &mut |t| {
@@ -1642,8 +1676,8 @@ mod tests {
                 .iter()
                 .any(|s| s.style == Style::Error && s.text == "boom")
         }));
-        assert_eq!(ansi(Style::Error), "\x1b[31m");
-        assert_eq!(ansi(Style::Assistant), "");
+        assert_eq!(theme::ansi(Style::Error), "\x1b[31m");
+        assert_eq!(theme::ansi(Style::Assistant), "");
     }
 
     fn mouse(button: MouseButton, x: usize, y: usize) -> Mouse {
