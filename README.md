@@ -219,5 +219,5 @@ Cada módulo tiene un contrato; se extiende implementándolo, no añadiendo capa
 - Binario estático stripped: **1,83 MiB** (objetivo <2,5 MiB de la spec TUI,
   límite 5 MiB).
 - Cold start `--version`: **1 ms** (10 corridas).
-- VmHWM: **1.220 KiB** en TUI idle; **1.860 KiB** en un turno live con TLS,
-  streaming y tool calling.
+- VmHWM: **1.432 KiB** en TUI idle; **1.988 KiB** en un turno live con TLS,
+  streaming y tool calling (medido en HEAD con el binario release).
