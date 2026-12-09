@@ -14,8 +14,28 @@ use crate::{Agent, AgentEvent};
 
 const MAX_DISPLAY_LINES: usize = 4000;
 
-const HELP: &str = "\n/help  /model <flash|pro>  /effort <none|low|high|max>  /status\n/undo  /compact  /clear  /exit\nateclas: Enter envía · Ctrl-C cancela · PgUp/PgDn scroll · ↑/↓ historial · Ctrl-U/W borra · Ctrl-D sale";
+const HELP: &str = "\n/help  /model <flash|pro>  /effort <none|low|high|max>  /status\n/plan [on|off|toggle]  /session [list|<nombre>|new <nombre>]\n/undo  /compact  /clear  /exit\natajos: Enter envía · Ctrl-C cancela · PgUp/PgDn scroll · ↑/↓ historial · Ctrl-U/W borra · Ctrl-D sale";
 const SCROLL_STEP: usize = 5;
+
+/// Semantic role of a transcript line. Only the drawing layer turns it into ANSI,
+/// so wrapping and truncation always count real characters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Style {
+    Plain,
+    User,
+    Assistant,
+    Tool,
+    Error,
+}
+
+fn ansi(style: Style) -> &'static str {
+    match style {
+        Style::Plain | Style::Assistant => "",
+        Style::User => "\x1b[1m",
+        Style::Tool => "\x1b[2m",
+        Style::Error => "\x1b[31m",
+    }
+}
 
 /// Original termios, shared with the panic hook: with `panic = "abort"` the
 /// `Drop` guard never runs, so the hook is the only chance to restore the tty.
@@ -44,6 +64,19 @@ fn restore_terminal_fds(out_fd: libc::c_int, tty_fd: libc::c_int) {
     unsafe {
         libc::write(out_fd, escape.as_ptr() as *const libc::c_void, escape.len());
     }
+}
+
+/// Current resident set size in KiB, read from procfs (0 if unavailable).
+fn rss_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("VmRSS:"))
+                .and_then(|v| v.split_whitespace().next())
+                .and_then(|n| n.parse().ok())
+        })
+        .unwrap_or(0)
 }
 
 fn take_resized() -> bool {
@@ -185,6 +218,7 @@ pub enum Action {
 pub struct Tui {
     header: String,
     display: Vec<String>,
+    styles: Vec<Style>,
     stream: String,
     input: Vec<char>,
     cursor: usize,
@@ -193,6 +227,9 @@ pub struct Tui {
     scroll: usize,
     status: String,
     last_usage: Option<crate::core::Usage>,
+    plan: bool,
+    context: (u64, u64),
+    rss_kb: u64,
     draw_error: Option<io::Error>,
 }
 
@@ -201,6 +238,7 @@ impl Tui {
         Tui {
             header,
             display: Vec::new(),
+            styles: Vec::new(),
             stream: String::new(),
             input: Vec::new(),
             cursor: 0,
@@ -209,6 +247,9 @@ impl Tui {
             scroll: 0,
             status: "listo".into(),
             last_usage: None,
+            plan: false,
+            context: (0, 0),
+            rss_kb: 0,
             draw_error: None,
         }
     }
@@ -217,16 +258,43 @@ impl Tui {
         let over = self.display.len().saturating_sub(MAX_DISPLAY_LINES);
         if over > 0 {
             self.display.drain(..over);
+            self.styles.drain(..over);
         }
     }
 
-    pub fn push_line(&mut self, s: impl Into<String>) {
+    fn push_line(&mut self, s: impl Into<String>) {
+        self.push_line_styled(Style::Plain, s);
+    }
+
+    fn push_line_styled(&mut self, style: Style, s: impl Into<String>) {
         let s = s.into();
         for line in s.split('\n') {
             self.display.push(line.to_string());
+            self.styles.push(style);
         }
         self.trim_display();
         self.scroll = 0;
+    }
+
+    fn push_error(&mut self, s: impl Into<String>) {
+        self.push_line_styled(Style::Error, s);
+    }
+
+    fn clear_display(&mut self) {
+        self.display.clear();
+        self.styles.clear();
+        self.stream.clear();
+        self.scroll = 0;
+    }
+
+    fn set_plan(&mut self, plan: bool) {
+        self.plan = plan;
+    }
+
+    /// Refresh the truthful footer: session bytes/limit and current RSS.
+    fn set_context(&mut self, used: u64, limit: u64) {
+        self.context = (used, limit);
+        self.rss_kb = rss_kb();
     }
 
     pub fn push_stream(&mut self, s: &str) {
@@ -237,7 +305,7 @@ impl Tui {
     pub fn commit_stream(&mut self) {
         if !self.stream.is_empty() {
             let s = std::mem::take(&mut self.stream);
-            self.push_line(s);
+            self.push_line_styled(Style::Assistant, s);
         }
     }
 
@@ -252,11 +320,14 @@ impl Tui {
             AgentEvent::ToolStart(name) => {
                 self.commit_stream();
                 self.status = format!("tool: {name}...");
-                self.push_line(format!("⚙ {name}"));
+                self.push_line_styled(Style::Tool, format!("⚙ {name}"));
             }
             AgentEvent::ToolDone { ok, preview } => {
                 self.status = "thinking...".into();
-                self.push_line(format!("  {} {preview}", if ok { "✓" } else { "✗" }));
+                self.push_line_styled(
+                    Style::Tool,
+                    format!("  {} {preview}", if ok { "✓" } else { "✗" }),
+                );
             }
             AgentEvent::Usage(u) => {
                 self.last_usage = Some(u);
@@ -402,43 +473,77 @@ impl Tui {
         }
     }
 
-    fn visible(&self, height: usize, width: usize) -> Vec<String> {
-        let stream = if self.stream.is_empty() {
+    fn visible(&self, height: usize, width: usize) -> Vec<(Style, String)> {
+        let stream: Vec<(Style, String)> = if self.stream.is_empty() {
             Vec::new()
         } else {
             wrap(&self.stream, width)
+                .into_iter()
+                .map(|l| (Style::Assistant, l))
+                .collect()
         };
         let want = height + self.scroll;
-        let mut rev: Vec<String> = Vec::with_capacity(want);
-        for line in stream.iter().rev() {
+        let mut rev: Vec<(Style, String)> = Vec::with_capacity(want);
+        for item in stream.iter().rev() {
             if rev.len() >= want {
                 break;
             }
-            rev.push(line.clone());
+            rev.push(item.clone());
         }
-        for line in self.display.iter().rev() {
+        for (i, line) in self.display.iter().enumerate().rev() {
             if rev.len() >= want {
                 break;
             }
+            let style = self.styles.get(i).copied().unwrap_or(Style::Plain);
             for l in wrap(line, width).iter().rev() {
                 if rev.len() >= want {
                     break;
                 }
-                rev.push(l.clone());
+                rev.push((style, l.clone()));
             }
         }
-        let mut window: Vec<String> = rev.into_iter().skip(self.scroll).take(height).collect();
+        let mut window: Vec<(Style, String)> =
+            rev.into_iter().skip(self.scroll).take(height).collect();
         window.reverse();
         while window.len() < height {
-            window.insert(0, String::new());
+            window.insert(0, (Style::Plain, String::new()));
         }
         window
     }
 
-    pub fn frame(&self, rows: usize, cols: usize) -> Vec<String> {
+    fn footer(&self, cols: usize) -> String {
+        let (hit, total) = self
+            .last_usage
+            .map(|u| (u.cache_hit as u64, (u.cache_hit + u.cache_miss) as u64))
+            .unwrap_or((0, 0));
+        let pct = hit
+            .checked_mul(100)
+            .and_then(|n| n.checked_div(total))
+            .unwrap_or(0);
+        let right = format!(
+            "ctx {:.1}/{:.0}M · cache {}% · {:.1}MiB",
+            self.context.0 as f64 / 1_048_576.0,
+            self.context.1 as f64 / 1_048_576.0,
+            pct,
+            self.rss_kb as f64 / 1024.0
+        );
+        let left = format!(" {}{}", if self.plan { "PLAN · " } else { "" }, self.status);
+        let pad = cols.saturating_sub(left.chars().count() + right.chars().count());
+        format!("{left}{}{right}", " ".repeat(pad))
+    }
+
+    #[cfg(test)]
+    fn frame(&self, rows: usize, cols: usize) -> Vec<String> {
+        self.frame_styled(rows, cols)
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect()
+    }
+
+    fn frame_styled(&self, rows: usize, cols: usize) -> Vec<(Style, String)> {
         let rows = rows.max(3);
         let mut out = Vec::with_capacity(rows);
-        out.push(truncate(&self.header, cols));
+        out.push((Style::Plain, truncate(&self.header, cols)));
         let height = rows - 3;
         out.extend(self.visible(height, cols));
         let offset = self.input_offset(cols);
@@ -448,11 +553,9 @@ impl Tui {
             .skip(offset)
             .take(cols.saturating_sub(3))
             .collect();
-        out.push(truncate(&format!("› {input}"), cols));
-        let right = "[PgUp/PgDn] scroll  [Ctrl-D] salir";
-        let left = format!(" {}", self.status);
-        let pad = cols.saturating_sub(left.chars().count() + right.chars().count());
-        out.push(truncate(&format!("{left}{}{right}", " ".repeat(pad)), cols));
+        let mark = if self.plan { "◈ " } else { "› " };
+        out.push((Style::Plain, truncate(&format!("{mark}{input}"), cols)));
+        out.push((Style::Plain, truncate(&self.footer(cols), cols)));
         out
     }
 
@@ -466,15 +569,16 @@ impl Tui {
     fn draw(&mut self, term: &mut Terminal) -> io::Result<()> {
         let (rows, cols) = term.size();
         let (rows, cols) = (rows as usize, cols as usize);
-        let frame = self.frame(rows, cols);
-        let mut out = String::with_capacity(rows * (cols + 8) + 32);
+        let frame = self.frame_styled(rows, cols);
+        let mut out = String::with_capacity(rows * (cols + 16) + 32);
         out.push_str("\x1b[H");
-        for (i, line) in frame.iter().enumerate() {
-            if i == 0 {
-                out.push_str("\x1b[7m");
+        for (i, (style, line)) in frame.iter().enumerate() {
+            let code = if i == 0 { "\x1b[7m" } else { ansi(*style) };
+            if !code.is_empty() {
+                out.push_str(code);
             }
             out.push_str(line);
-            if i == 0 {
+            if !code.is_empty() {
                 out.push_str("\x1b[0m");
             }
             out.push_str("\x1b[K");
@@ -626,6 +730,8 @@ pub enum Command {
     Model(Option<String>),
     Effort(Option<String>),
     Status,
+    Plan(Option<String>),
+    Session(Option<String>),
     Undo,
     Compact,
     Clear,
@@ -634,14 +740,27 @@ pub enum Command {
 
 /// Pure parser: no I/O, no agent. Input is the text after the leading '/'.
 pub fn parse_command(input: &str) -> Result<Command> {
-    let mut parts = input.split_whitespace();
-    let name = parts.next().unwrap_or("");
-    let arg = parts.next().map(str::to_string);
+    let input = input.trim_start();
+    let (name, rest) = match input.split_once(char::is_whitespace) {
+        Some((n, r)) => (n, r.trim()),
+        None => (input, ""),
+    };
+    let first = || rest.split_whitespace().next().map(str::to_string);
     Ok(match name {
         "help" => Command::Help,
-        "model" => Command::Model(arg),
-        "effort" => Command::Effort(arg),
+        "model" => Command::Model(first()),
+        "effort" => Command::Effort(first()),
         "status" => Command::Status,
+        "plan" => Command::Plan(if rest.is_empty() {
+            None
+        } else {
+            Some(rest.to_string())
+        }),
+        "session" => Command::Session(if rest.is_empty() {
+            None
+        } else {
+            Some(rest.to_string())
+        }),
         "undo" => Command::Undo,
         "compact" => Command::Compact,
         "clear" => Command::Clear,
@@ -661,6 +780,11 @@ pub trait CommandHost {
     fn effort(&self) -> Effort;
     fn set_effort(&mut self, effort: Effort);
     fn status(&self) -> String;
+    fn plan_mode(&self) -> bool;
+    fn set_plan_mode(&mut self, on: bool);
+    fn session_list(&self) -> Result<String>;
+    fn switch_session(&mut self, name: Option<&str>) -> Result<String>;
+    fn new_session(&mut self, name: &str) -> Result<String>;
     fn clear(&mut self) -> Result<String>;
     fn compact(&mut self) -> Result<usize>;
     fn undo(&mut self) -> Result<usize>;
@@ -681,6 +805,21 @@ impl CommandHost for Agent {
     }
     fn status(&self) -> String {
         Agent::status(self)
+    }
+    fn plan_mode(&self) -> bool {
+        Agent::plan_mode(self)
+    }
+    fn set_plan_mode(&mut self, on: bool) {
+        Agent::set_plan_mode(self, on);
+    }
+    fn session_list(&self) -> Result<String> {
+        Agent::session_list(self)
+    }
+    fn switch_session(&mut self, name: Option<&str>) -> Result<String> {
+        Agent::switch_session(self, name)
+    }
+    fn new_session(&mut self, name: &str) -> Result<String> {
+        Agent::new_session(self, name)
     }
     fn clear(&mut self) -> Result<String> {
         Agent::clear(self)
@@ -717,6 +856,29 @@ pub fn execute_command(
             ))),
         },
         Command::Status => Ok(host.status()),
+        Command::Plan(arg) => match arg.as_deref() {
+            None | Some("toggle" | "on" | "off") => {
+                let on = match arg.as_deref() {
+                    Some("on") => true,
+                    Some("off") => false,
+                    _ => !host.plan_mode(),
+                };
+                host.set_plan_mode(on);
+                Ok(if on {
+                    "plan mode: ON (solo lectura: bash/write/edit bloqueados)".to_string()
+                } else {
+                    "plan mode: OFF".to_string()
+                })
+            }
+            Some(other) => Err(Error::Config(format!(
+                "bad plan arg {other}; use on|off|toggle"
+            ))),
+        },
+        Command::Session(arg) => match arg.as_deref() {
+            None | Some("list") => host.session_list(),
+            Some(rest) if rest.starts_with("new ") => host.new_session(rest[4..].trim()),
+            Some(name) => host.switch_session(Some(name)),
+        },
         Command::Clear => host
             .clear()
             .map(|p| format!("sesión limpiada; log archivado en {p}")),
@@ -754,6 +916,9 @@ pub fn run(agent: &mut Agent) -> Result<()> {
     tui.push_line("Escribe un prompt. Ctrl-D sale, Ctrl-C cancela.");
 
     loop {
+        tui.set_plan(agent.plan_mode());
+        let (used, limit) = agent.session_stats();
+        tui.set_context(used, limit);
         tui.draw(&mut term)?;
         let key = match term.read_key() {
             Ok(k) => k,
@@ -765,15 +930,24 @@ pub fn run(agent: &mut Agent) -> Result<()> {
             Action::None => {}
             Action::Submit => {
                 let prompt = tui.take_prompt();
-                tui.push_line(format!("› {prompt}"));
+                tui.push_line_styled(Style::User, format!("› {prompt}"));
                 if let Some(cmd) = prompt.strip_prefix('/') {
                     match parse_command(cmd) {
                         Ok(cmd) => {
-                            if execute_command(cmd, agent, &mut |t| tui.push_line(t)) {
+                            let mut out = String::new();
+                            let quit = execute_command(cmd, agent, &mut |t| {
+                                out.push_str(t);
+                                out.push('\n');
+                            });
+                            if prompt.starts_with("/session") {
+                                tui.clear_display();
+                            }
+                            tui.push_line(out.trim_end());
+                            if quit {
                                 return Ok(());
                             }
                         }
-                        Err(e) => tui.push_line(format!("· {e}")),
+                        Err(e) => tui.push_error(format!("· {e}")),
                     }
                     continue;
                 }
@@ -799,11 +973,11 @@ pub fn run(agent: &mut Agent) -> Result<()> {
                     Ok(()) => {}
                     Err(Error::Cancelled) => {
                         tui.commit_stream();
-                        tui.push_line("· cancelado");
+                        tui.push_error("· cancelado");
                     }
                     Err(e) => {
                         tui.commit_stream();
-                        tui.push_line(format!("· error: {e}"));
+                        tui.push_error(format!("· error: {e}"));
                     }
                 }
                 tui.status = "listo".into();
@@ -1080,6 +1254,10 @@ mod tests {
         }
     }
 
+    fn lines(v: Vec<(Style, String)>) -> Vec<String> {
+        v.into_iter().map(|(_, s)| s).collect()
+    }
+
     #[test]
     fn scroll_moves_the_viewport() {
         let mut t = Tui::new("h".into());
@@ -1087,16 +1265,16 @@ mod tests {
             t.push_line(format!("l{i}"));
         }
         let height = 5;
-        let bottom = t.visible(height, 20);
+        let bottom = lines(t.visible(height, 20));
         assert_eq!(bottom.last().unwrap(), "l29");
         t.handle_key(Key::PgUp);
-        let up = t.visible(height, 20);
+        let up = lines(t.visible(height, 20));
         assert_eq!(up.last().unwrap(), "l24");
         t.handle_key(Key::PgDn);
-        assert_eq!(t.visible(height, 20), bottom);
+        assert_eq!(lines(t.visible(height, 20)), bottom);
         t.push_line("nuevo");
         assert_eq!(
-            t.visible(height, 20).last().unwrap(),
+            lines(t.visible(height, 20)).last().unwrap(),
             "nuevo",
             "new output resets scroll"
         );
@@ -1106,14 +1284,44 @@ mod tests {
     fn streaming_text_is_wrapped_into_view() {
         let mut t = Tui::new("h".into());
         t.push_stream("hola mundo largo");
-        let v = t.visible(10, 6);
-        let text = v.join("\n");
+        let text = lines(t.visible(10, 6)).join("\n");
         assert!(text.contains("hola"), "{text}");
         assert!(text.contains("mundo"), "{text}");
         t.commit_stream();
         assert!(t.stream.is_empty());
         assert_eq!(t.display.last().unwrap(), "hola mundo largo");
-        assert!(t.visible(10, 6).join("").contains("mundo"));
+        assert!(lines(t.visible(10, 6)).join("").contains("mundo"));
+    }
+
+    #[test]
+    fn styles_survive_wrapping_and_render_ansi() {
+        let mut t = Tui::new("h".into());
+        t.push_line_styled(Style::User, "linea de usuario");
+        t.push_error("boom");
+        let f = t.frame_styled(6, 8);
+        // wrapped fragments of a styled line keep the style
+        let user = f.iter().filter(|(s, _)| *s == Style::User).count();
+        assert!(user >= 2, "user line wraps into 2+ fragments: {f:?}");
+        assert!(f.iter().any(|(s, l)| *s == Style::Error && l == "boom"));
+        assert_eq!(ansi(Style::Error), "\x1b[31m");
+        assert_eq!(ansi(Style::Assistant), "");
+    }
+
+    #[test]
+    fn footer_shows_context_cache_and_rss() {
+        let mut t = Tui::new("h".into());
+        t.set_context(2 << 20, 16 << 20);
+        t.on_event(AgentEvent::Usage(crate::core::Usage {
+            prompt_tokens: 100,
+            completion_tokens: 10,
+            reasoning_tokens: 0,
+            cache_hit: 75,
+            cache_miss: 25,
+        }));
+        let footer = &t.frame(10, 120)[9];
+        assert!(footer.contains("ctx 2.0/16M"), "{footer}");
+        assert!(footer.contains("cache 75%"), "{footer}");
+        assert!(footer.contains("MiB"), "{footer}");
     }
 
     #[test]
@@ -1159,6 +1367,7 @@ mod tests {
         effort: Effort,
         images: bool,
         cleared: bool,
+        plan: bool,
     }
 
     impl Fake {
@@ -1168,6 +1377,7 @@ mod tests {
                 effort: Effort::High,
                 images: false,
                 cleared: false,
+                plan: false,
             }
         }
     }
@@ -1189,6 +1399,26 @@ mod tests {
         }
         fn status(&self) -> String {
             format!("status {} {}", self.model, self.effort.as_str())
+        }
+        fn plan_mode(&self) -> bool {
+            self.plan
+        }
+        fn set_plan_mode(&mut self, on: bool) {
+            self.plan = on;
+        }
+        fn session_list(&self) -> Result<String> {
+            Ok("sesiones:\n  default [actual]\n  otra [locked]".into())
+        }
+        fn switch_session(&mut self, name: Option<&str>) -> Result<String> {
+            if name == Some("ocupada") {
+                return Err(Error::Session(
+                    "ocupada is locked by another process".into(),
+                ));
+            }
+            Ok(format!("sesión: {}", name.unwrap_or("default")))
+        }
+        fn new_session(&mut self, name: &str) -> Result<String> {
+            Ok(format!("sesión nueva: {name}"))
         }
         fn clear(&mut self) -> Result<String> {
             self.cleared = true;
@@ -1229,6 +1459,16 @@ mod tests {
             Command::Effort(Some("low".into()))
         );
         assert_eq!(parse_command("status").unwrap(), Command::Status);
+        assert_eq!(parse_command("plan").unwrap(), Command::Plan(None));
+        assert_eq!(
+            parse_command("plan off").unwrap(),
+            Command::Plan(Some("off".into()))
+        );
+        assert_eq!(parse_command("session").unwrap(), Command::Session(None));
+        assert_eq!(
+            parse_command("session new trabajo").unwrap(),
+            Command::Session(Some("new trabajo".into()))
+        );
         assert_eq!(parse_command("undo").unwrap(), Command::Undo);
         assert_eq!(parse_command("compact").unwrap(), Command::Compact);
         assert_eq!(parse_command("clear").unwrap(), Command::Clear);
@@ -1263,6 +1503,20 @@ mod tests {
         assert!(out.contains("compactado: 2"));
         let (_, out) = run_cmd("undo", &mut host);
         assert!(out.contains("deshecho"));
+
+        let (_, out) = run_cmd("plan", &mut host);
+        assert!(out.contains("ON"), "{out}");
+        assert!(host.plan);
+        let (_, out) = run_cmd("plan off", &mut host);
+        assert!(out.contains("OFF"), "{out}");
+        assert!(!host.plan);
+
+        let (_, out) = run_cmd("session", &mut host);
+        assert!(out.contains("[locked]"), "{out}");
+        let (_, out) = run_cmd("session trabajo", &mut host);
+        assert!(out.contains("sesión: trabajo"), "{out}");
+        let (_, out) = run_cmd("session new otro", &mut host);
+        assert!(out.contains("sesión nueva: otro"), "{out}");
     }
 
     #[test]

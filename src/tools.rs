@@ -13,6 +13,7 @@ use crate::session::Session;
 pub const TOOLS_JSON: &[u8] = br#"[
 {"type":"function","function":{"name":"bash","description":"Run a shell command.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_s":{"type":"integer"}},"required":["command"]}}},
 {"type":"function","function":{"name":"read_file","description":"Read a text file.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},
+{"type":"function","function":{"name":"list_dir","description":"List one directory, names only.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":[]}}},
 {"type":"function","function":{"name":"write_file","description":"Write a text file, replacing it.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
 {"type":"function","function":{"name":"edit_file","description":"Replace exactly one occurrence of old with new.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}}}
 ]"#;
@@ -39,7 +40,7 @@ impl ToolRun {
 }
 
 fn render_stored(session: &Session, id: u64, size: u64) -> Result<String> {
-    let preview = session.preview(id, 2 * 1024, 2 * 1024)?;
+    let preview = session.preview(id, PREVIEW_BYTES, PREVIEW_BYTES)?;
     let out = ToolOutput::Stored {
         preview: preview.into_boxed_str(),
     };
@@ -50,6 +51,14 @@ fn render_stored(session: &Session, id: u64, size: u64) -> Result<String> {
 }
 
 const MAX_FSIZE: u64 = 64 << 20;
+/// Head and tail kept inline for a stored result.
+const PREVIEW_BYTES: usize = 2 * 1024;
+/// bash timeout when the call does not say otherwise, and its ceiling.
+const DEFAULT_TIMEOUT_S: u64 = 120;
+const MAX_TIMEOUT_S: u64 = 600;
+/// Grace between SIGTERM and SIGKILL, and the poll interval while waiting.
+const KILL_GRACE: Duration = Duration::from_millis(200);
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 fn run_bash(session: &mut Session, args: &[u8]) -> Result<ToolRun> {
     run_bash_limited(session, args, MAX_FSIZE)
@@ -95,7 +104,7 @@ fn run_bash_limited(session: &mut Session, args: &[u8], fsize: u64) -> Result<To
         });
     }
     let mut child = cmd.spawn()?;
-    let timeout = Duration::from_secs(a.timeout_s.unwrap_or(120).min(600));
+    let timeout = Duration::from_secs(a.timeout_s.unwrap_or(DEFAULT_TIMEOUT_S).min(MAX_TIMEOUT_S));
     let deadline = Instant::now() + timeout;
     let mut killed = false;
     let status = loop {
@@ -108,12 +117,12 @@ fn run_bash_limited(session: &mut Session, args: &[u8], fsize: u64) -> Result<To
             // needs graceful cleanup beyond that.
             // SAFETY: kill(2) on the child's process group; the pid is alive here.
             unsafe { libc::kill(-(child.id() as i32), libc::SIGTERM) };
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(KILL_GRACE);
             // SAFETY: same process group, still owned by the child handle.
             unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
             break child.try_wait()?;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(POLL_INTERVAL);
     };
     // try_wait can still return None right after SIGKILL: reap to avoid zombies.
     let status = match status {
@@ -190,7 +199,7 @@ fn read_file(session: &mut Session, args: &[u8]) -> Result<ToolRun> {
     };
     Ok(ToolRun::ok(format!(
         "[stored results/{id}.txt, {stored} bytes{note}]\n{}",
-        session.preview(id, 2 * 1024, 2 * 1024)?
+        session.preview(id, PREVIEW_BYTES, PREVIEW_BYTES)?
     )))
 }
 
@@ -268,11 +277,54 @@ fn edit_file(_session: &mut Session, args: &[u8]) -> Result<ToolRun> {
     Ok(ToolRun::ok(format!("edited {}", a.path)))
 }
 
+const MAX_LIST: usize = 500;
+
+fn list_dir(_session: &mut Session, args: &[u8]) -> Result<ToolRun> {
+    #[derive(Deserialize)]
+    struct Args {
+        #[serde(default)]
+        path: Option<String>,
+    }
+    let a: Args = match serde_json::from_slice(args) {
+        Ok(a) => a,
+        Err(e) => {
+            return Ok(ToolRun::err(format!(
+                "error: invalid list_dir arguments: {e}"
+            )));
+        }
+    };
+    let dir = a.path.unwrap_or_else(|| ".".into());
+    let mut names: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == ".git" {
+            continue;
+        }
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        names.push(if is_dir { format!("{name}/") } else { name });
+        if names.len() >= MAX_LIST {
+            break;
+        }
+    }
+    if names.is_empty() {
+        return Ok(ToolRun::ok(format!("{dir}: (empty)")));
+    }
+    names.sort_unstable();
+    let note = if names.len() >= MAX_LIST {
+        format!("\n[... capped at {MAX_LIST} entries]")
+    } else {
+        String::new()
+    };
+    Ok(ToolRun::ok(format!("{dir}:\n{}{note}", names.join("\n"))))
+}
+
 /// Dispatch one tool call. Tool failures are results, not process errors.
 pub fn dispatch(session: &mut Session, name: &str, args: &[u8]) -> ToolRun {
     let result = match name {
         "bash" => run_bash(session, args),
         "read_file" => read_file(session, args),
+        "list_dir" => list_dir(session, args),
         "write_file" => write_file(session, args),
         "edit_file" => edit_file(session, args),
         other => return ToolRun::err(format!("error: unknown tool {other}")),
@@ -303,7 +355,10 @@ mod tests {
             .iter()
             .map(|t| t["function"]["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["bash", "read_file", "write_file", "edit_file"]);
+        assert_eq!(
+            names,
+            ["bash", "read_file", "list_dir", "write_file", "edit_file"]
+        );
     }
 
     #[test]
@@ -442,6 +497,33 @@ mod tests {
             format!(r#"{{"path":"{}"}}"#, dir.display()).as_bytes(),
         );
         assert!(!r.ok);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn list_dir_lists_sorts_and_skips_git() {
+        let dir = tmpdir("ls");
+        let mut s = Session::open(&dir).unwrap();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        std::fs::create_dir(dir.join(".git")).unwrap();
+        let r = dispatch(
+            &mut s,
+            "list_dir",
+            format!(r#"{{"path":"{}"}}"#, dir.display()).as_bytes(),
+        );
+        assert!(r.ok, "{}", r.text);
+        assert!(r.text.contains("sub/"), "{}", r.text);
+        assert!(r.text.contains("a.txt"), "{}", r.text);
+        assert!(!r.text.contains(".git"), "{}", r.text);
+
+        std::fs::write(dir.join("file"), b"x").unwrap();
+        let r = dispatch(
+            &mut s,
+            "list_dir",
+            format!(r#"{{"path":"{}"}}"#, dir.join("file").display()).as_bytes(),
+        );
+        assert!(!r.ok, "a file is not a directory");
         std::fs::remove_dir_all(&dir).ok();
     }
 

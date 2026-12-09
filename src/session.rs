@@ -13,6 +13,15 @@ use crate::core::{
 };
 
 const KEEP_ARCHIVES: usize = 10;
+/// Append-only log name inside a session directory.
+pub const LOG_FILE: &str = "events.jsonl";
+
+/// Bytes already persisted in a session's log (0 if it does not exist).
+pub fn log_len(dir: &Path) -> u64 {
+    std::fs::metadata(dir.join(LOG_FILE))
+        .map(|m| m.len())
+        .unwrap_or(0)
+}
 
 pub struct Session {
     pub dir: PathBuf,
@@ -164,6 +173,22 @@ fn lock_session(dir: &Path) -> Result<File> {
     Ok(lock)
 }
 
+/// Whether a process holds the session lock. Opens a second handle and probes
+/// `flock` without blocking; a missing `.lock` means the session is free.
+pub fn lock_is_held(dir: &Path) -> bool {
+    let path = dir.join(".lock");
+    let Ok(f) = OpenOptions::new().read(true).write(true).open(&path) else {
+        return false;
+    };
+    // SAFETY: `f` is a valid fd owned here; flock only needs that.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return true;
+    }
+    // SAFETY: same fd; releasing the probe lock we just took.
+    unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+    false
+}
+
 impl Session {
     pub fn open(dir: &Path) -> Result<Session> {
         Self::open_with_budget(dir, RESULTS_BUDGET)
@@ -173,7 +198,7 @@ impl Session {
         let results = dir.join("results");
         std::fs::create_dir_all(&results)?;
         std::fs::create_dir_all(dir.join("tmp"))?;
-        let log_path = dir.join("events.jsonl");
+        let log_path = dir.join(LOG_FILE);
         let messages = replay(&log_path)?;
         let seq = messages.last().map(|m| m.seq + 1).unwrap_or(1);
         let lock = lock_session(dir)?;
@@ -253,7 +278,7 @@ impl Session {
     /// Archive the log and start an empty session (the lock moves to the new file).
     pub fn clear(&mut self) -> Result<PathBuf> {
         self.log.sync_data()?;
-        let log_path = self.dir.join("events.jsonl");
+        let log_path = self.dir.join(LOG_FILE);
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -289,7 +314,7 @@ impl Session {
     /// Write only the live messages to a temp file, then rename over events.jsonl.
     /// The `.lock` file is untouched, so the session stays exclusively ours.
     fn rewrite_log(&mut self) -> Result<()> {
-        let path = self.dir.join("events.jsonl");
+        let path = self.dir.join(LOG_FILE);
         let tmp = self.dir.join("events.jsonl.tmp");
         {
             let mut f = File::create(&tmp)?;
@@ -332,6 +357,10 @@ impl Session {
 
     pub fn history_bytes(&self) -> u64 {
         self.history_bytes
+    }
+
+    pub fn history_limit(&self) -> u64 {
+        self.history_limit
     }
 
     /// Durability point: once per turn, not per message.
@@ -542,7 +571,7 @@ mod tests {
         drop(s);
         let mut f = OpenOptions::new()
             .append(true)
-            .open(dir.join("events.jsonl"))
+            .open(dir.join(LOG_FILE))
             .unwrap();
         f.write_all(br#"{"seq":2,"kind":"msg","role":"user","wire":"#)
             .unwrap();
@@ -561,7 +590,7 @@ mod tests {
         drop(s);
         let mut f = OpenOptions::new()
             .append(true)
-            .open(dir.join("events.jsonl"))
+            .open(dir.join(LOG_FILE))
             .unwrap();
         f.write_all(b"not json\n").unwrap();
         f.write_all(br#"{"seq":3,"kind":"msg","role":"user","wire":"\"content\":\"tres\""}"#)
@@ -587,6 +616,17 @@ mod tests {
         }
         drop(first);
         assert!(Session::open(&dir).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn lock_is_held_reflects_the_writer() {
+        let dir = tmpdir("lockheld");
+        let s = Session::open(&dir).unwrap();
+        assert!(lock_is_held(&dir), "our own writer holds the lock");
+        drop(s);
+        assert!(!lock_is_held(&dir), "released after drop");
+        assert!(!lock_is_held(&tmpdir("nolock")));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -761,10 +801,10 @@ mod tests {
             ))
             .unwrap();
         }
-        let before = std::fs::metadata(dir.join("events.jsonl")).unwrap().len();
+        let before = std::fs::metadata(dir.join(LOG_FILE)).unwrap().len();
         let keep = s.messages[15].seq;
         assert_eq!(s.compact(keep).unwrap(), 15);
-        let after = std::fs::metadata(dir.join("events.jsonl")).unwrap().len();
+        let after = std::fs::metadata(dir.join(LOG_FILE)).unwrap().len();
         assert!(after < before, "disk must shrink: {after} < {before}");
         assert!(!dir.join("events.jsonl.tmp").exists());
         assert!(Session::open(&dir).is_err(), "lock survives the rewrite");

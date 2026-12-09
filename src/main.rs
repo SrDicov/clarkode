@@ -32,10 +32,32 @@ use crate::deepseek::{Effort, MODEL_FLASH, MODEL_PRO};
 use crate::session::Session;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Cap for the system prompt (AGENTS.md / --system-file): it rides every request.
+#[cfg(feature = "tls")]
+const MAX_SYSTEM_FILE: usize = 64 * 1024;
+/// Cap for an error response body we are willing to show.
+#[cfg(feature = "tls")]
+const MAX_ERROR_BODY: usize = 64 * 1024;
+
+/// Model from the environment, falling back to the flash default.
+#[cfg(feature = "tls")]
+fn default_model() -> String {
+    std::env::var("DEEPSEEK_MODEL").unwrap_or_else(|_| MODEL_FLASH.to_string())
+}
+
+/// Base URL from the environment, falling back to the public endpoint.
+#[cfg(feature = "tls")]
+fn base_url_env() -> String {
+    std::env::var("DEEPSEEK_BASE_URL").unwrap_or_else(|_| deepseek::DEFAULT_BASE_URL.into())
+}
+
+fn sessions_root() -> PathBuf {
+    PathBuf::from(".clarkode").join("sessions")
+}
 
 #[cfg(feature = "tls")]
 const SYSTEM_PROMPT: &str = "You are Clarkode, a minimal coding agent in the user's terminal. \
-You have tools: bash, read_file, write_file, edit_file. Work in the current directory. \
+You have tools: bash, read_file, list_dir, write_file, edit_file. Work in the current directory. \
 Inspect before editing; prefer small verifiable steps; verify with bash after changes. \
 Never invent file contents. If a tool fails, read the error and adapt. \
 Answer in the user's language, concise.";
@@ -118,9 +140,13 @@ fn session_dir(name: Option<&str>) -> PathBuf {
         return PathBuf::from(dir);
     }
     match name {
-        Some(n) => PathBuf::from(".clarkode").join("sessions").join(n),
+        Some(n) => named_session_dir(n),
         None => PathBuf::from(".clarkode"),
     }
+}
+
+fn named_session_dir(name: &str) -> PathBuf {
+    sessions_root().join(name)
 }
 
 // ---------------------------------------------------------------------------
@@ -222,6 +248,12 @@ fn check_model_switch(model: &str, has_images: bool) -> Result<()> {
     Ok(())
 }
 
+/// Tools that mutate state: hard-blocked while plan mode is on.
+#[cfg(feature = "tls")]
+fn plan_denied(name: &str) -> bool {
+    matches!(name, "bash" | "write_file" | "edit_file")
+}
+
 #[cfg(feature = "tls")]
 fn parse_model(s: &str) -> Result<String> {
     let m = match s {
@@ -239,7 +271,7 @@ fn parse_ask(args: &[String]) -> Result<AskArgs> {
     let mut image = None;
     let mut session = None;
     let mut system_file = None;
-    let mut model = std::env::var("DEEPSEEK_MODEL").unwrap_or_else(|_| MODEL_FLASH.to_string());
+    let mut model = default_model();
     let mut words = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -403,6 +435,7 @@ struct Agent {
     base: BaseUrl,
     api_key: String,
     last_usage: Option<core::Usage>,
+    plan_mode: bool,
 }
 
 #[cfg(feature = "tls")]
@@ -416,10 +449,7 @@ impl Agent {
         deepseek::validate_model(&model)?;
         let api_key = std::env::var("DEEPSEEK_API_KEY")
             .map_err(|_| Error::Config("DEEPSEEK_API_KEY is not set".into()))?;
-        let base = parse_base_url(
-            &std::env::var("DEEPSEEK_BASE_URL")
-                .unwrap_or_else(|_| deepseek::DEFAULT_BASE_URL.into()),
-        )?;
+        let base = parse_base_url(&base_url_env())?;
         let session = Session::open(session)?;
         let mut system = SYSTEM_PROMPT.to_string();
         let extra = match system_file {
@@ -427,10 +457,10 @@ impl Agent {
             None => std::fs::read_to_string("AGENTS.md").ok(),
         };
         if let Some(extra) = extra {
-            if extra.len() > 64 * 1024 {
+            if extra.len() > MAX_SYSTEM_FILE {
                 return Err(Error::Cap {
                     what: "system file",
-                    limit: 64 * 1024,
+                    limit: MAX_SYSTEM_FILE,
                 });
             }
             system.push_str("\n\n");
@@ -448,6 +478,7 @@ impl Agent {
             base,
             api_key,
             last_usage: None,
+            plan_mode: false,
         })
     }
 
@@ -472,6 +503,76 @@ impl Agent {
         self.effort = effort;
     }
 
+    fn plan_mode(&self) -> bool {
+        self.plan_mode
+    }
+
+    fn set_plan_mode(&mut self, on: bool) {
+        self.plan_mode = on;
+    }
+
+    fn session_stats(&self) -> (u64, u64) {
+        (self.session.history_bytes(), self.session.history_limit())
+    }
+
+    fn session_list(&self) -> Result<String> {
+        let mut rows = vec![("default".to_string(), session_dir(None))];
+        let root = sessions_root();
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                    && let Some(name) = entry.file_name().to_str()
+                {
+                    rows.push((name.to_string(), entry.path()));
+                }
+            }
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        let current = std::fs::canonicalize(&self.session.dir).ok();
+        let mut out = String::from("sesiones:");
+        for (name, dir) in rows {
+            let is_current = current.is_some() && std::fs::canonicalize(&dir).ok() == current;
+            let tag = if is_current {
+                " [actual]"
+            } else if crate::session::lock_is_held(&dir) {
+                " [locked]"
+            } else {
+                ""
+            };
+            out.push_str(&format!("\n  {name}{tag}"));
+        }
+        Ok(out)
+    }
+
+    fn switch_session(&mut self, name: Option<&str>) -> Result<String> {
+        let target = match name {
+            Some(n) => {
+                validate_session_name(n)?;
+                named_session_dir(n)
+            }
+            None => session_dir(None),
+        };
+        let label = name.unwrap_or("default");
+        let current = std::fs::canonicalize(&self.session.dir).ok();
+        if current.is_some() && std::fs::canonicalize(&target).ok() == current {
+            return Ok(format!("ya estás en la sesión {label}"));
+        }
+        self.session = Session::open(&target)?;
+        Ok(format!("sesión: {label}"))
+    }
+
+    fn new_session(&mut self, name: &str) -> Result<String> {
+        validate_session_name(name)?;
+        let target = named_session_dir(name);
+        if crate::session::log_len(&target) > 0 {
+            return Err(Error::Config(format!(
+                "la sesión {name} ya existe; usa /session {name}"
+            )));
+        }
+        self.session = Session::open(&target)?;
+        Ok(format!("sesión nueva: {name}"))
+    }
+
     fn clear(&mut self) -> Result<String> {
         let archived = self.session.clear()?;
         Ok(archived.display().to_string())
@@ -491,9 +592,10 @@ impl Agent {
     fn status(&self) -> String {
         let usage = self.last_usage.unwrap_or_default();
         format!(
-            "model {} · effort {} · {} msgs · {:.1} KiB historia · último turno: prompt {} (cache {}/{})",
+            "model {} · effort {} · plan {} · {} msgs · {:.1} KiB historia · último turno: prompt {} (cache {}/{})",
             self.model,
             self.effort.as_str(),
+            if self.plan_mode { "on" } else { "off" },
             self.session.messages.len(),
             self.session.history_bytes() as f64 / 1024.0,
             usage.prompt_tokens,
@@ -540,7 +642,16 @@ impl Agent {
                     }
                 } else {
                     sink(AgentEvent::ToolStart(&call.name));
-                    let run = tools::dispatch(&mut self.session, &call.name, &call.arguments);
+                    let run = if self.plan_mode && plan_denied(&call.name) {
+                        tools::ToolRun {
+                            ok: false,
+                            text: "error: plan mode is read-only: bash, write_file and \
+                                   edit_file are disabled; use read_file or list_dir, or /plan off"
+                                .into(),
+                        }
+                    } else {
+                        tools::dispatch(&mut self.session, &call.name, &call.arguments)
+                    };
                     sink(AgentEvent::ToolDone {
                         ok: run.ok,
                         preview: run.text.lines().next().unwrap_or(""),
@@ -688,7 +799,7 @@ fn exchange<S: std::io::Read + std::io::Write>(
     };
     if head.status != 200 {
         let mut body = transport::Body::new(&mut reader, &head);
-        let text = transport::read_body_capped(&mut body, 64 * 1024)
+        let text = transport::read_body_capped(&mut body, MAX_ERROR_BODY)
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default();
         if matches!(head.status, 408 | 429) || (500..=599).contains(&head.status) {
@@ -714,7 +825,7 @@ fn exchange<S: std::io::Read + std::io::Write>(
         .unwrap_or(false);
     if !is_sse {
         let mut body = transport::Body::new(&mut reader, &head);
-        let text = transport::read_body_capped(&mut body, 64 * 1024)
+        let text = transport::read_body_capped(&mut body, MAX_ERROR_BODY)
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default();
         return Err(Error::Protocol(format!(
@@ -776,11 +887,9 @@ fn retry_or_fatal(e: std::io::Error) -> Result<Sent> {
 #[cfg(feature = "tls")]
 fn doctor_cmd() -> Result<()> {
     transport::install()?;
-    let model = std::env::var("DEEPSEEK_MODEL").unwrap_or_else(|_| MODEL_FLASH.to_string());
+    let model = default_model();
     deepseek::validate_model(&model)?;
-    let base = parse_base_url(
-        &std::env::var("DEEPSEEK_BASE_URL").unwrap_or_else(|_| deepseek::DEFAULT_BASE_URL.into()),
-    )?;
+    let base = parse_base_url(&base_url_env())?;
     let key = std::env::var_os("DEEPSEEK_API_KEY").is_some();
     let started = Instant::now();
     let stream =
@@ -825,7 +934,7 @@ fn cli_sink() -> impl FnMut(AgentEvent<'_>) {
 
 #[cfg(feature = "tls")]
 fn tui_cmd(args: &[String]) -> Result<()> {
-    let mut model = std::env::var("DEEPSEEK_MODEL").unwrap_or_else(|_| MODEL_FLASH.to_string());
+    let mut model = default_model();
     let mut effort = Effort::High;
     let mut session: Option<String> = None;
     let mut system_file: Option<PathBuf> = None;
@@ -894,7 +1003,7 @@ fn ask_cmd(args: &[String]) -> Result<()> {
 #[cfg(feature = "tls")]
 fn repl() -> Result<()> {
     transport::install()?;
-    let model = std::env::var("DEEPSEEK_MODEL").unwrap_or_else(|_| MODEL_FLASH.to_string());
+    let model = default_model();
     let mut agent = Agent::new(model, Effort::High, &session_dir(None), None)?;
     let mut sink = cli_sink();
     let stdin = std::io::stdin();
@@ -960,6 +1069,31 @@ mod tests {
         assert!(check_model_switch(MODEL_PRO, false).is_ok());
         assert!(check_model_switch(MODEL_PRO, true).is_err());
         assert!(check_model_switch("deepseek-chat", false).is_err());
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn system_prompt_lists_every_tool() {
+        // The prompt names tools by hand; this test is the drift alarm.
+        let v: serde_json::Value = serde_json::from_slice(tools::TOOLS_JSON).unwrap();
+        for t in v.as_array().unwrap() {
+            let name = t["function"]["name"].as_str().unwrap();
+            assert!(
+                SYSTEM_PROMPT.contains(name),
+                "SYSTEM_PROMPT does not mention tool {name}"
+            );
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn plan_mode_denies_only_mutations() {
+        for name in ["bash", "write_file", "edit_file"] {
+            assert!(plan_denied(name), "{name} must be blocked in plan mode");
+        }
+        for name in ["read_file", "list_dir"] {
+            assert!(!plan_denied(name), "{name} must stay available");
+        }
     }
 
     #[cfg(feature = "tls")]

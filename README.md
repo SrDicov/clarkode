@@ -45,7 +45,12 @@ existe. `--system-file <ruta>` reemplaza esa lectura: nunca se cargan ambos.
 ## Comandos de la TUI
 
 `/help`, `/model <flash|pro>`, `/effort <none|low|high|max>`, `/status`,
+`/plan [on|off|toggle]`, `/session [list|<nombre>|new <nombre>]`,
 `/undo`, `/compact`, `/clear`, `/exit`.
+
+`/plan` es un modo de sesión de solo lectura: `bash`, `write_file` y
+`edit_file` se rechazan en el dispatcher; `read_file` y `list_dir` siguen
+disponibles. No persiste: si el proceso muere, el modo muere con él.
 
 Teclas: Enter envía, Ctrl-C cancela el turno, PgUp/PgDn scroll, ↑/↓ historial,
 Ctrl-U/W borra, Ctrl-D sale. Ctrl-Z está deshabilitado dentro de la TUI.
@@ -60,7 +65,7 @@ Ctrl-U/W borra, Ctrl-D sale. Ctrl-Z está deshabilitado dentro de la TUI.
 - `src/deepseek.rs` - wire OpenAI-compatible, SSE acotado, acumuladores, base64 streaming.
 - `src/transport.rs` - HTTP/1.1 síncrono, chunked, TLS, `poll(2)` + self-pipe de SIGINT.
 - `src/session.rs` - `events.jsonl` append-only, replay tolerante a torn write, result store FIFO.
-- `src/tools.rs` - dispatch estático: `bash`, `read_file`, `write_file`, `edit_file`.
+- `src/tools.rs` - dispatch estático: `bash`, `read_file`, `list_dir`, `write_file`, `edit_file`.
 - `src/tui.rs` - TUI mínima sobre libc + ANSI (sin ratatui/crossterm): pantalla
   alternativa, modo raw, viewport con scroll, editor de línea e historial.
 
@@ -71,6 +76,8 @@ Ctrl-U/W borra, Ctrl-D sale. Ctrl-Z está deshabilitado dentro de la TUI.
   preview cabeza+cola y presupuesto FIFO de 64 MiB.
 - La forma de wire es solo OpenAI-compatible chat completions.
 - Sin scroll durante streaming: el bucle corre en un hilo.
+- `/session` en la TUI lista y cambia sesiones bajo el mismo `.lock`; no hay
+  preview ni borrado desde la TUI.
 - Ancho de glifos por número de `char`: CJK/emoji anchos descuadran la alineación.
 - Las imágenes se reenvían en base64 en cada request; `events.jsonl` guarda solo ruta y tamaño.
 - `reasoning_content` se conserva en el sub-turno de tools y se suelta al
@@ -88,7 +95,7 @@ Ctrl-U/W borra, Ctrl-D sale. Ctrl-Z está deshabilitado dentro de la TUI.
 
 ## Métricas medidas (x86_64-unknown-linux-musl, release)
 
-- Binario estático stripped: **~1,6 MiB** (objetivo <2 MiB, límite 5 MiB).
+- Binario estático stripped: **~1,65 MiB** (objetivo <2 MiB, límite 5 MiB).
 - Cold start `--version`: **1 ms**.
 - VmHWM: **~1 MB** en TUI/local idle; **1,5-2 MB** en turnos con TLS,
   streaming y tool calling.
