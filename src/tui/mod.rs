@@ -297,6 +297,10 @@ pub struct Tui {
     metrics: crate::core::Metrics,
     plan: bool,
     rss_kb: u64,
+    /// Bytes typed during a turn that do not yet form a complete key.
+    pending_input: Vec<u8>,
+    /// Complete keys from during a turn, applied to the composer after it.
+    queued: Vec<Key>,
     frame_buf: String,
     draw_error: Option<io::Error>,
 }
@@ -320,6 +324,8 @@ impl Tui {
             metrics: crate::core::Metrics::default(),
             plan: false,
             rss_kb: 0,
+            pending_input: Vec::new(),
+            queued: Vec::new(),
             frame_buf: String::new(),
             draw_error: None,
         }
@@ -364,6 +370,30 @@ impl Tui {
         self.display.clear();
         self.stream.clear();
         self.scroll = 0;
+    }
+
+    /// Keys typed while the turn was running: scrolling and details apply
+    /// immediately, the rest is queued for the composer after the turn.
+    fn drain_live_input(&mut self) {
+        let mut bytes = std::mem::take(&mut self.pending_input);
+        bytes.extend(transport::take_input());
+        let mut rest = &bytes[..];
+        while !rest.is_empty() {
+            match parse_key(rest) {
+                Some((key, used)) => {
+                    rest = &rest[used..];
+                    match key {
+                        Key::PgUp => self.scroll = self.scroll.saturating_add(SCROLL_STEP),
+                        Key::PgDn => self.scroll = self.scroll.saturating_sub(SCROLL_STEP),
+                        Key::CtrlO => self.details = !self.details,
+                        Key::CtrlC | Key::Resize => {}
+                        other => self.queued.push(other),
+                    }
+                }
+                None => break,
+            }
+        }
+        self.pending_input = rest.to_vec();
     }
 
     /// Paint an image (half blocks) or its metadata card into the transcript.
@@ -1360,6 +1390,7 @@ pub fn run(agent: &mut Agent) -> Result<()> {
                 tui.draw(&mut term)?;
                 let mut last = Instant::now() - FRAME_INTERVAL;
                 let mut sink = |ev: AgentEvent<'_>| {
+                    tui.drain_live_input();
                     let structural = !matches!(ev, AgentEvent::Content(_));
                     tui.on_event(ev);
                     if structural || last.elapsed() >= FRAME_INTERVAL {
@@ -1369,8 +1400,18 @@ pub fn run(agent: &mut Agent) -> Result<()> {
                         }
                     }
                 };
+                transport::watch_input(true);
                 let result = agent.user_turn(&prompt, None, &mut sink);
+                transport::watch_input(false);
                 drop(sink);
+                // Apply what was typed during the turn.
+                tui.drain_live_input();
+                for key in std::mem::take(&mut tui.queued) {
+                    if let Action::Quit = tui.handle_key(key) {
+                        return Ok(());
+                    }
+                }
+                tui.pending_input.clear();
                 if let Some(e) = tui.draw_error.take() {
                     return Err(e.into());
                 }

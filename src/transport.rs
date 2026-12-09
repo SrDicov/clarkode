@@ -16,6 +16,28 @@ const NO_FD: RawFd = -1;
 /// Scratch size for draining the cancellation pipe.
 const CANCEL_DRAIN_BUF: usize = 32;
 
+/// While set, network waits also poll stdin and queue what arrives, so the
+/// TUI stays interactive during a turn without a second thread.
+#[cfg(feature = "tls")]
+static WATCH_INPUT: AtomicBool = AtomicBool::new(false);
+
+std::thread_local! {
+    /// Bytes read from stdin during a network wait (single thread, no lock).
+    #[cfg(feature = "tls")]
+    static PENDING_INPUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(feature = "tls")]
+pub fn watch_input(on: bool) {
+    WATCH_INPUT.store(on, Ordering::SeqCst);
+}
+
+/// Drain the bytes typed while a turn was running.
+#[cfg(feature = "tls")]
+pub fn take_input() -> Vec<u8> {
+    PENDING_INPUT.with(|p| std::mem::take(&mut *p.borrow_mut()))
+}
+
 static SIGNAL_WRITE_FD: AtomicI32 = AtomicI32::new(NO_FD);
 static SIGNAL_READ_FD: AtomicI32 = AtomicI32::new(NO_FD);
 static CANCELLED: AtomicBool = AtomicBool::new(false);
@@ -82,25 +104,42 @@ fn drain_cancel(pipe: RawFd) -> bool {
 #[cfg(feature = "tls")]
 pub fn wait_fd(fd: RawFd, events: i16, timeout: Duration) -> io::Result<()> {
     let cancel_fd = SIGNAL_READ_FD.load(Ordering::Relaxed);
-    let mut fds = [
-        libc::pollfd {
-            fd,
-            events,
-            revents: 0,
-        },
-        libc::pollfd {
+    // Up to three sources: the fd we wait for, the cancel pipe, stdin.
+    let mut fds = [libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    }; 3];
+    let mut n = 1;
+    let cancel_at = if cancel_fd != NO_FD {
+        fds[n] = libc::pollfd {
             fd: cancel_fd,
             events: libc::POLLIN,
             revents: 0,
-        },
-    ];
-    let nfds = if cancel_fd != NO_FD { 2 } else { 1 };
+        };
+        n += 1;
+        Some(n - 1)
+    } else {
+        None
+    };
+    let stdin_at = if WATCH_INPUT.load(Ordering::Relaxed) {
+        fds[n] = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        n += 1;
+        Some(n - 1)
+    } else {
+        None
+    };
+    let nfds = n;
     let deadline = std::time::Instant::now() + timeout;
     loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         let ms = left.as_millis().min(i32::MAX as u128) as i32;
-        // SAFETY: fds is a valid array of nfds pollfd entries for the call.
-        let n = unsafe { libc::poll(fds.as_mut_ptr(), nfds, ms) };
+        // SAFETY: fds is a valid array of `nfds` pollfd entries for the call.
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), nfds as libc::nfds_t, ms) };
         if n < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
@@ -114,10 +153,31 @@ pub fn wait_fd(fd: RawFd, events: i16, timeout: Duration) -> io::Result<()> {
         if n == 0 {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "i/o timeout"));
         }
-        if nfds == 2 && fds[1].revents & libc::POLLIN != 0 {
+        if let Some(i) = cancel_at
+            && fds[i].revents & libc::POLLIN != 0
+        {
             drain_cancel(cancel_fd);
             CANCELLED.store(true, Ordering::SeqCst);
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        if let Some(i) = stdin_at
+            && fds[i].revents != 0
+        {
+            let mut buf = [0u8; 256];
+            // SAFETY: valid buffer, fd 0 is stdin.
+            let k = unsafe {
+                libc::read(
+                    libc::STDIN_FILENO,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                )
+            };
+            if k > 0 {
+                PENDING_INPUT.with(|p| p.borrow_mut().extend_from_slice(&buf[..k as usize]));
+            } else if k == 0 {
+                // EOF/closed: stop polling it or poll would spin on POLLHUP.
+                fds[i].fd = NO_FD;
+            }
         }
         if fds[0].revents != 0 {
             return Ok(());
