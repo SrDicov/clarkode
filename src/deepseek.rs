@@ -684,6 +684,76 @@ mod tests {
         out
     }
 
+    /// The layers below DeepSeek semantics (HTTP transport, generic SSE framing,
+    /// session log) compose for any wire: a second provider only needs its own
+    /// request writer and accumulator.
+    #[test]
+    fn wire_seam_composes_without_deepseek_semantics() {
+        use crate::core::{Role, StoredMessage};
+        use crate::session::Session;
+        use crate::transport::{Body, read_head, write_head};
+        use std::io::{BufReader, Write as _};
+        use std::net::{TcpListener, TcpStream};
+
+        const OTHER_SSE: &str = "event: ping\ndata: {\"otro\":\"wire\"}\n\ndata: segundo\n\n";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut b = [0u8; 512];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut b).unwrap();
+                req.extend_from_slice(&b[..n]);
+            }
+            write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{OTHER_SSE}",
+                OTHER_SSE.len()
+            )
+            .unwrap();
+            sock.flush().unwrap();
+            req
+        });
+
+        let mut sock = TcpStream::connect(addr).unwrap();
+        write_head(&mut sock, "127.0.0.1", "/otro/proveedor", "k", 0).unwrap();
+        sock.flush().unwrap();
+        let mut r = BufReader::new(sock);
+        let head = read_head(&mut r).unwrap();
+        assert_eq!(head.status, 200);
+
+        let dir = std::env::temp_dir().join(format!("clarkode-seam-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut session = Session::open(&dir).unwrap();
+        let mut events = Vec::new();
+        {
+            let mut body = Body::new(&mut r, &head);
+            let mut sse = SseReader::new(&mut body);
+            while let Some(ev) = sse.next_event().unwrap() {
+                events.push(String::from_utf8(ev.data.to_vec()).unwrap());
+                session
+                    .append(StoredMessage::simple(
+                        0,
+                        Role::User,
+                        ev.data.to_vec().into_boxed_slice(),
+                    ))
+                    .unwrap();
+            }
+        }
+        let req = server.join().unwrap();
+        assert_eq!(events, ["{\"otro\":\"wire\"}", "segundo"]);
+        assert_eq!(session.messages.len(), 2, "session persists any wire");
+        let text = String::from_utf8(req).unwrap();
+        assert!(text.starts_with("POST /otro/proveedor "), "{text}");
+        assert!(text.contains("Host: 127.0.0.1"), "{text}");
+        assert!(
+            text.contains(crate::transport::USER_AGENT),
+            "UA carries the real version: {text}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn sse_basic_and_multidata() {
         assert_eq!(

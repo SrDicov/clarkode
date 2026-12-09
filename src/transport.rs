@@ -135,6 +135,10 @@ pub struct Head {
     pub retry_after: Option<u64>,
 }
 
+/// User-Agent built from the crate version, never a literal.
+#[cfg(feature = "tls")]
+pub const USER_AGENT: &str = concat!("clarkode/", env!("CARGO_PKG_VERSION"));
+
 #[cfg(feature = "tls")]
 pub fn write_head<W: Write>(
     w: &mut W,
@@ -147,7 +151,7 @@ pub fn write_head<W: Write>(
         w,
         "POST {path} HTTP/1.1\r\n\
          Host: {host}\r\n\
-         User-Agent: clarkode/0.1\r\n\
+         User-Agent: {USER_AGENT}\r\n\
          Authorization: Bearer {api_key}\r\n\
          Accept: text/event-stream\r\n\
          Accept-Encoding: identity\r\n\

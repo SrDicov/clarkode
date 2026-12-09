@@ -176,6 +176,8 @@ pub enum Retry {
 
 pub const BACKOFF_S: [u64; 6] = [1, 2, 4, 8, 16, 30];
 pub const MAX_ATTEMPTS: u8 = 5;
+/// Retry-After is honored but never longer than this.
+pub const MAX_RETRY_AFTER_S: u64 = 60;
 
 /// Pure retry policy. `status == None` means a connection reset before any
 /// response. Retries only before the first content delta.
@@ -198,7 +200,7 @@ pub fn retry_decision(
         return Retry::Never;
     }
     if let Some(s) = retry_after_s {
-        return Retry::After(Duration::from_secs(s.min(60)));
+        return Retry::After(Duration::from_secs(s.min(MAX_RETRY_AFTER_S)));
     }
     Retry::After(Duration::from_secs(
         BACKOFF_S[(attempt as usize) % BACKOFF_S.len()],

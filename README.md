@@ -105,6 +105,7 @@ Cada módulo tiene un contrato; se extiende implementándolo, no añadiendo capa
 | Cancelación con fixture determinista | Verificada en pty (turno cancelado, TUI usable, historial válido), no con servidor de fixtures. | Un fixture más con el caso cancelado. |
 | Medición en VPS de 128 MB | Requiere acceso al VPS. | Copiar el binario y `/usr/bin/time -v`. |
 | Smoke live en CI | Requiere `DEEPSEEK_API_KEY`; no se commitea una clave. | Variable de entorno en CI. |
+| Segundo wire/proveedor real | Se probó la costura (HTTP + SSE genérico + sesión componen para un payload ajeno a DeepSeek), pero `exchange()` aún llama a `deepseek` directamente y no hay usuario que lo pida. | Extraer un trait `Wire` de `exchange()` (~80 líneas) + módulo del proveedor. |
 
 ## Métricas medidas (x86_64-unknown-linux-musl, release)
 

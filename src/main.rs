@@ -92,6 +92,9 @@ const TURN_DEADLINE: Duration = Duration::from_secs(600);
 /// Poll interval while sleeping between retries (keeps cancel responsive).
 #[cfg(feature = "tls")]
 const RETRY_POLL: Duration = Duration::from_millis(10);
+/// Buffer for the request head + streamed body before it hits the socket.
+#[cfg(feature = "tls")]
+const WRITE_BUF: usize = 8192;
 
 fn main() {
     if let Err(e) = run() {
@@ -776,7 +779,7 @@ fn exchange<S: std::io::Read + std::io::Write>(
     content_length: u64,
     on_delta: &mut dyn FnMut(Delta<'_>),
 ) -> Result<Sent> {
-    let mut stream = std::io::BufWriter::with_capacity(8192, stream);
+    let mut stream = std::io::BufWriter::with_capacity(WRITE_BUF, stream);
     if let Err(e) =
         transport::write_head(&mut stream, &base.host, &base.path, api_key, content_length)
     {
