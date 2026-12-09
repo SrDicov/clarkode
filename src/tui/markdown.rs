@@ -10,6 +10,8 @@ use super::theme::Style;
 pub struct Span {
     pub style: Style,
     pub text: String,
+    /// OSC 8 target: the terminal makes the text clickable.
+    pub link: Option<String>,
 }
 
 /// One rendered line: spans that together fit the requested width.
@@ -22,6 +24,7 @@ impl StyledLine {
     fn plain(text: impl Into<String>) -> StyledLine {
         StyledLine {
             spans: vec![Span {
+                link: None,
                 style: Style::Plain,
                 text: text.into(),
             }],
@@ -98,6 +101,7 @@ fn push_span(out: &mut Vec<Span>, style: Style, text: &str) {
     match out.last_mut() {
         Some(last) if last.style == style => last.text.push_str(text),
         _ => out.push(Span {
+            link: None,
             style,
             text: text.to_string(),
         }),
@@ -130,8 +134,17 @@ pub fn inline(text: &str, base: Style) -> Vec<Span> {
                 .and_then(|c| rest[c + 2..].find(')').map(|e| (c, c + 2 + e)));
             match link {
                 Some((close, end)) => {
-                    push_span(&mut out, Style::Link, &rest[1..close]);
-                    push_span(&mut out, Style::Dim, &format!(" {}", &rest[close + 2..end]));
+                    // A URL from the model must never carry escape bytes into OSC 8.
+                    let url: String = rest[close + 2..end]
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect();
+                    out.push(Span {
+                        link: Some(url.clone()),
+                        style: Style::Link,
+                        text: rest[1..close].to_string(),
+                    });
+                    push_span(&mut out, Style::Dim, &format!(" {url}"));
                     rest = &rest[end + 1..];
                 }
                 None => {
@@ -166,6 +179,382 @@ pub fn inline(text: &str, base: Style) -> Vec<Span> {
     push_span(&mut out, base, &plain);
     out
 }
+
+/// A tiny lexical profile: no grammar, just the shapes that matter.
+struct Lang {
+    name: &'static str,
+    keywords: &'static [&'static str],
+    line_comment: &'static str,
+    block: Option<(&'static str, &'static str)>,
+    quotes: &'static [char],
+}
+
+const LANGS: &[Lang] = &[
+    Lang {
+        name: "rust",
+        keywords: &[
+            "fn", "let", "mut", "pub", "use", "struct", "enum", "impl", "trait", "match", "if",
+            "else", "for", "while", "loop", "return", "self", "Self", "mod", "const", "static",
+            "async", "await", "move", "ref", "type", "where", "unsafe", "extern", "crate", "super",
+            "in", "as", "break", "continue", "dyn", "true", "false",
+        ],
+        line_comment: "//",
+        block: Some(("/*", "*/")),
+        quotes: &['"'],
+    },
+    Lang {
+        name: "c",
+        keywords: &[
+            "int", "char", "void", "struct", "enum", "union", "static", "const", "unsigned",
+            "signed", "long", "short", "float", "double", "if", "else", "for", "while", "do",
+            "switch", "case", "default", "return", "break", "continue", "typedef", "sizeof",
+            "extern", "inline", "NULL", "true", "false",
+        ],
+        line_comment: "//",
+        block: Some(("/*", "*/")),
+        quotes: &['"', '\''],
+    },
+    Lang {
+        name: "sh",
+        keywords: &[
+            "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case",
+            "esac", "in", "function", "return", "local", "export", "readonly", "set", "unset",
+            "shift", "exit", "trap", "true", "false",
+        ],
+        line_comment: "#",
+        block: None,
+        quotes: &['"', '\''],
+    },
+    Lang {
+        name: "python",
+        keywords: &[
+            "def", "class", "import", "from", "as", "if", "elif", "else", "for", "while", "return",
+            "yield", "try", "except", "finally", "raise", "with", "lambda", "pass", "break",
+            "continue", "global", "nonlocal", "assert", "del", "in", "is", "not", "and", "or",
+            "None", "True", "False", "async", "await", "match", "case",
+        ],
+        line_comment: "#",
+        block: None,
+        quotes: &['"', '\''],
+    },
+    Lang {
+        name: "js",
+        keywords: &[
+            "function",
+            "const",
+            "let",
+            "var",
+            "if",
+            "else",
+            "for",
+            "while",
+            "do",
+            "return",
+            "class",
+            "extends",
+            "new",
+            "this",
+            "super",
+            "import",
+            "export",
+            "from",
+            "default",
+            "async",
+            "await",
+            "try",
+            "catch",
+            "finally",
+            "throw",
+            "typeof",
+            "instanceof",
+            "in",
+            "of",
+            "switch",
+            "case",
+            "break",
+            "continue",
+            "null",
+            "undefined",
+            "true",
+            "false",
+            "interface",
+            "type",
+            "enum",
+            "implements",
+        ],
+        line_comment: "//",
+        block: Some(("/*", "*/")),
+        quotes: &['"', '\'', '`'],
+    },
+    Lang {
+        name: "json",
+        keywords: &["true", "false", "null"],
+        line_comment: "",
+        block: None,
+        quotes: &['"'],
+    },
+    Lang {
+        name: "yaml",
+        keywords: &["true", "false", "null", "yes", "no"],
+        line_comment: "#",
+        block: None,
+        quotes: &['"', '\''],
+    },
+    Lang {
+        name: "toml",
+        keywords: &["true", "false"],
+        line_comment: "#",
+        block: None,
+        quotes: &['"', '\''],
+    },
+    Lang {
+        name: "sql",
+        keywords: &[
+            "select",
+            "from",
+            "where",
+            "insert",
+            "into",
+            "values",
+            "update",
+            "set",
+            "delete",
+            "create",
+            "table",
+            "index",
+            "drop",
+            "alter",
+            "join",
+            "left",
+            "right",
+            "inner",
+            "outer",
+            "on",
+            "group",
+            "by",
+            "order",
+            "having",
+            "limit",
+            "offset",
+            "union",
+            "and",
+            "or",
+            "not",
+            "null",
+            "as",
+            "distinct",
+            "case",
+            "when",
+            "then",
+            "else",
+            "end",
+            "primary",
+            "key",
+            "foreign",
+            "references",
+        ],
+        line_comment: "--",
+        block: Some(("/*", "*/")),
+        quotes: &['\''],
+    },
+    Lang {
+        name: "zig",
+        keywords: &[
+            "fn",
+            "const",
+            "var",
+            "pub",
+            "struct",
+            "enum",
+            "union",
+            "if",
+            "else",
+            "for",
+            "while",
+            "return",
+            "break",
+            "continue",
+            "defer",
+            "errdefer",
+            "try",
+            "catch",
+            "switch",
+            "comptime",
+            "inline",
+            "export",
+            "extern",
+            "usingnamespace",
+            "test",
+            "true",
+            "false",
+            "null",
+            "undefined",
+            "async",
+            "await",
+        ],
+        line_comment: "//",
+        block: None,
+        quotes: &['"'],
+    },
+    Lang {
+        name: "go",
+        keywords: &[
+            "func",
+            "package",
+            "import",
+            "var",
+            "const",
+            "type",
+            "struct",
+            "interface",
+            "map",
+            "chan",
+            "if",
+            "else",
+            "for",
+            "range",
+            "switch",
+            "case",
+            "default",
+            "return",
+            "break",
+            "continue",
+            "go",
+            "defer",
+            "select",
+            "nil",
+            "true",
+            "false",
+            "err",
+        ],
+        line_comment: "//",
+        block: Some(("/*", "*/")),
+        quotes: &['"', '`'],
+    },
+];
+
+/// Resolve a fence language (with common aliases) to a profile.
+fn profile(lang: &str) -> Option<&'static Lang> {
+    let lower = lang.to_ascii_lowercase();
+    let name = match lower.as_str() {
+        "rs" => "rust",
+        "py" => "python",
+        "bash" | "zsh" | "shell" | "console" => "sh",
+        "ts" | "tsx" | "jsx" | "javascript" | "typescript" => "js",
+        "yml" => "yaml",
+        "cpp" | "c++" | "h" | "hpp" => "c",
+        other => other,
+    };
+    LANGS.iter().find(|l| l.name == name)
+}
+
+fn starts_with(chars: &[char], at: usize, pat: &str) -> bool {
+    for (i, c) in (at..).zip(pat.chars()) {
+        if chars.get(i) != Some(&c) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Lex one line. `in_block` carries an open /* */ across lines of one fence.
+fn highlight_line(line: &str, lang: &Lang, in_block: &mut bool) -> Vec<Span> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = Vec::new();
+    let mut plain = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let flush = |out: &mut Vec<Span>, plain: &mut String| {
+            if !plain.is_empty() {
+                push_span(out, Style::Plain, &std::mem::take(plain));
+            }
+        };
+        if *in_block {
+            let (_, end) = lang.block.unwrap_or(("", ""));
+            let start = i;
+            while i < chars.len() && !starts_with(&chars, i, end) {
+                i += 1;
+            }
+            if i < chars.len() {
+                i += end.chars().count();
+                *in_block = false;
+            }
+            let text: String = chars[start..i].iter().collect();
+            push_span(&mut out, Style::Comment, &text);
+            continue;
+        }
+        if let Some((open, _)) = lang.block
+            && !open.is_empty()
+            && starts_with(&chars, i, open)
+        {
+            flush(&mut out, &mut plain);
+            *in_block = true;
+            i += open.chars().count();
+            continue;
+        }
+        if !lang.line_comment.is_empty() && starts_with(&chars, i, lang.line_comment) {
+            flush(&mut out, &mut plain);
+            let text: String = chars[i..].iter().collect();
+            push_span(&mut out, Style::Comment, &text);
+            break;
+        }
+        let c = chars[i];
+        if lang.quotes.contains(&c) {
+            flush(&mut out, &mut plain);
+            let start = i;
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == c {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let text: String = chars[start..i.min(chars.len())].iter().collect();
+            push_span(&mut out, Style::Str, &text);
+            continue;
+        }
+        if c.is_ascii_digit() {
+            flush(&mut out, &mut plain);
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '.' | '_'))
+            {
+                i += 1;
+            }
+            let text: String = chars[start..i].iter().collect();
+            push_span(&mut out, Style::Number, &text);
+            continue;
+        }
+        if c.is_alphanumeric() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if lang.keywords.contains(&word.as_str()) {
+                flush(&mut out, &mut plain);
+                push_span(&mut out, Style::Keyword, &word);
+            } else {
+                plain.push_str(&word);
+            }
+            continue;
+        }
+        plain.push(c);
+        i += 1;
+    }
+    if !plain.is_empty() {
+        push_span(&mut out, Style::Plain, &plain);
+    }
+    out
+}
+
+/// Lines highlighted per code block; the rest stays plain.
+const MAX_HIGHLIGHT_LINES: usize = 200;
 
 /// Word-wrap by display width (wide chars count 2).
 fn wrap_width(text: &str, width: usize) -> Vec<String> {
@@ -303,6 +692,7 @@ pub fn render(text: &str, width: usize) -> Vec<StyledLine> {
             let diff = lang.eq_ignore_ascii_case("diff");
             out.push(StyledLine {
                 spans: vec![Span {
+                    link: None,
                     style: Style::Dim,
                     text: if lang.is_empty() {
                         "│".into()
@@ -312,29 +702,53 @@ pub fn render(text: &str, width: usize) -> Vec<StyledLine> {
                 }],
             });
             i += 1;
+            let lexer = profile(lang);
+            let mut in_block = false;
+            let mut code_lines = 0usize;
             while i < lines.len() && !lines[i].trim_start().starts_with("```") {
-                let style = if diff {
-                    match lines[i].trim_start().chars().next() {
+                let mut spans = vec![Span {
+                    link: None,
+                    style: Style::Dim,
+                    text: "│ ".into(),
+                }];
+                if diff {
+                    let style = match lines[i].trim_start().chars().next() {
                         Some('+') => Style::DiffAdd,
                         Some('-') => Style::DiffRemove,
                         _ => Style::Dim,
-                    }
+                    };
+                    spans.push(Span {
+                        link: None,
+                        style,
+                        text: lines[i].to_string(),
+                    });
                 } else {
-                    Style::Code
-                };
-                out.push(StyledLine {
-                    spans: vec![
-                        Span {
-                            style: Style::Dim,
-                            text: "│ ".into(),
-                        },
-                        Span {
-                            style,
+                    match lexer {
+                        Some(l) if code_lines < MAX_HIGHLIGHT_LINES => {
+                            spans.extend(highlight_line(lines[i], l, &mut in_block));
+                        }
+                        _ => spans.push(Span {
+                            link: None,
+                            style: Style::Code,
                             text: lines[i].to_string(),
-                        },
-                    ],
-                });
+                        }),
+                    }
+                }
+                out.push(StyledLine { spans });
+                code_lines += 1;
                 i += 1;
+            }
+            if code_lines > MAX_HIGHLIGHT_LINES {
+                out.push(StyledLine {
+                    spans: vec![Span {
+                        link: None,
+                        style: Style::Dim,
+                        text: format!(
+                            "│ … {} lines not highlighted",
+                            code_lines - MAX_HIGHLIGHT_LINES
+                        ),
+                    }],
+                });
             }
             i += 1;
             continue;
@@ -357,6 +771,7 @@ pub fn render(text: &str, width: usize) -> Vec<StyledLine> {
         if t.starts_with("---") && t.chars().all(|c| c == '-' || c.is_whitespace()) {
             out.push(StyledLine {
                 spans: vec![Span {
+                    link: None,
                     style: Style::Dim,
                     text: "─".repeat(width),
                 }],
@@ -373,6 +788,7 @@ pub fn render(text: &str, width: usize) -> Vec<StyledLine> {
             }
             for w in wrap_width(&body, width.saturating_sub(2)) {
                 let mut spans = vec![Span {
+                    link: None,
                     style: Style::Quote,
                     text: "│ ".into(),
                 }];
@@ -395,6 +811,7 @@ pub fn render(text: &str, width: usize) -> Vec<StyledLine> {
             let wrapped = wrap_width(rest, width.saturating_sub(indent));
             for (k, w) in wrapped.iter().enumerate() {
                 let mut spans = vec![Span {
+                    link: None,
                     style: Style::Plain,
                     text: if k == 0 {
                         marker.clone()
@@ -519,6 +936,64 @@ mod tests {
         for line in render(&wide, 12) {
             assert!(line.width() <= 12, "{line:?}");
         }
+    }
+
+    #[test]
+    fn links_carry_a_sanitized_osc8_target() {
+        let spans = inline("mira [docs](http://x/a) ya", Style::Plain);
+        let link = spans.iter().find(|s| s.style == Style::Link).unwrap();
+        assert_eq!(link.text, "docs");
+        assert_eq!(link.link.as_deref(), Some("http://x/a"));
+        // Escape bytes from the model never reach the OSC 8 payload.
+        let spans = inline("[x](http://a\u{1b}]0;pwn\u{7}b)", Style::Plain);
+        let link = spans.iter().find(|s| s.style == Style::Link).unwrap();
+        let url = link.link.as_deref().unwrap();
+        assert!(!url.chars().any(|c| c.is_control()), "{url:?}");
+        assert!(url.contains("http://a"));
+    }
+
+    #[test]
+    fn lexer_marks_tokens_by_language() {
+        let styles = |l: &StyledLine| l.spans.iter().map(|s| s.style).collect::<Vec<_>>();
+        let out = render("```rust\nfn main() { let x = 1; // fin\n```", 60);
+        let st = styles(&out[1]);
+        assert!(st.contains(&Style::Keyword), "{st:?}");
+        assert!(st.contains(&Style::Number), "{st:?}");
+        assert!(st.contains(&Style::Comment), "{st:?}");
+
+        let out = render("```python\nx = \"hola\"\n```", 60);
+        assert!(styles(&out[1]).contains(&Style::Str));
+
+        // An open block comment carries into the next line.
+        let out = render("```c\n/* uno\ndos */ int x;\n```", 60);
+        assert!(styles(&out[1]).contains(&Style::Comment));
+        assert!(styles(&out[2]).contains(&Style::Comment));
+        assert!(styles(&out[2]).contains(&Style::Keyword));
+
+        // Unknown language stays plain.
+        let out = render("```nope\nfn main()\n```", 60);
+        assert!(out[1].spans.iter().all(|s| s.style != Style::Keyword));
+
+        // Aliases resolve.
+        assert!(profile("ts").is_some());
+        assert!(profile("yml").is_some());
+        assert!(profile("nope").is_none());
+    }
+
+    #[test]
+    fn lexer_caps_lines_per_block() {
+        let body = "let x = 1;\n".repeat(205);
+        let out = render(&format!("```rust\n{body}```"), 60);
+        let last = out.last().unwrap();
+        assert!(
+            last.spans
+                .last()
+                .unwrap()
+                .text
+                .contains("5 lines not highlighted"),
+            "{:?}",
+            last.spans
+        );
     }
 
     #[test]

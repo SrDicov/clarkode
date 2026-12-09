@@ -23,6 +23,10 @@ pub enum Style {
         fg: (u8, u8, u8),
         bg: (u8, u8, u8),
     },
+    Keyword,
+    Str,
+    Comment,
+    Number,
 }
 
 pub fn ansi(style: Style) -> &'static str {
@@ -41,6 +45,10 @@ pub fn ansi(style: Style) -> &'static str {
         Style::DiffAdd => "\x1b[32m",
         Style::DiffRemove => "\x1b[31m",
         Style::Cell { .. } => "",
+        Style::Keyword => "\x1b[35m",
+        Style::Str => "\x1b[32m",
+        Style::Comment => "\x1b[2m",
+        Style::Number => "\x1b[33m",
     }
 }
 

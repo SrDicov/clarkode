@@ -217,6 +217,7 @@ fn wrap_styled(line: &markdown::StyledLine, width: usize) -> Vec<markdown::Style
             if cur_w > 0 && cur_w + cw > width {
                 if !chunk.is_empty() {
                     cur.push(markdown::Span {
+                        link: None,
                         style: span.style,
                         text: std::mem::take(&mut chunk),
                     });
@@ -231,6 +232,7 @@ fn wrap_styled(line: &markdown::StyledLine, width: usize) -> Vec<markdown::Style
         }
         if !chunk.is_empty() {
             cur.push(markdown::Span {
+                link: None,
                 style: span.style,
                 text: chunk,
             });
@@ -346,6 +348,7 @@ impl Tui {
         for line in s.split('\n') {
             self.push_block(Block::plain(markdown::StyledLine {
                 spans: vec![markdown::Span {
+                    link: None,
                     style,
                     text: line.to_string(),
                 }],
@@ -381,6 +384,7 @@ impl Tui {
             }
             media::Preview::Card(card) => self.push_block(Block::plain(markdown::StyledLine {
                 spans: vec![markdown::Span {
+                    link: None,
                     style: Style::Dim,
                     text: card,
                 }],
@@ -427,6 +431,7 @@ impl Tui {
                     let mut lines = markdown::render(&md, self.cols);
                     if let Some(first) = lines.first_mut() {
                         first.spans.push(markdown::Span {
+                            link: None,
                             style: Style::Dim,
                             text: " [copy]".into(),
                         });
@@ -457,6 +462,7 @@ impl Tui {
                 self.push_block(Block {
                     lines: vec![markdown::StyledLine {
                         spans: vec![markdown::Span {
+                            link: None,
                             style: Style::Tool,
                             text: format!("⚙ {name}"),
                         }],
@@ -470,6 +476,7 @@ impl Tui {
                 self.status = "thinking...".into();
                 let body = markdown::StyledLine {
                     spans: vec![markdown::Span {
+                        link: None,
                         style: Style::Tool,
                         text: format!("  {} {preview}", if ok { "✓" } else { "✗" }),
                     }],
@@ -691,6 +698,7 @@ impl Tui {
                 rev.push(WindowRow {
                     line: markdown::StyledLine {
                         spans: vec![markdown::Span {
+                            link: None,
                             style: Style::Assistant,
                             text: l.clone(),
                         }],
@@ -708,6 +716,7 @@ impl Tui {
                 rev.push(WindowRow {
                     line: markdown::StyledLine {
                         spans: vec![markdown::Span {
+                            link: None,
                             style: Style::Dim,
                             text: format!("  … {} more (click)", block.lines.len() - shown),
                         }],
@@ -823,6 +832,7 @@ impl Tui {
         let mut out = Vec::with_capacity(rows);
         let plain = |s: String| markdown::StyledLine {
             spans: vec![markdown::Span {
+                link: None,
                 style: Style::Plain,
                 text: s,
             }],
@@ -872,10 +882,16 @@ impl Tui {
                 out.push_str("\x1b[7m");
             }
             for span in &line.spans {
+                if let Some(url) = &span.link {
+                    out.push_str(&format!("\x1b]8;;{url}\x1b\\"));
+                }
                 let styled = theme::write_style(span.style, &mut out);
                 out.push_str(&span.text);
                 if styled {
                     out.push_str("\x1b[0m");
+                }
+                if span.link.is_some() {
+                    out.push_str("\x1b]8;;\x1b\\");
                 }
             }
             if i == 0 {

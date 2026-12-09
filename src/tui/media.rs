@@ -456,6 +456,7 @@ fn half_blocks(rgb: &[u8], w: u32, h: u32, cols: usize, max_rows: usize) -> Vec<
             let top = px(x, y);
             let bottom = if y + 1 < out_h { px(x, y + 1) } else { top };
             spans.push(Span {
+                link: None,
                 style: Style::Cell {
                     fg: top,
                     bg: bottom,
