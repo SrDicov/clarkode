@@ -31,6 +31,12 @@ const ESC_WAIT: Duration = Duration::from_millis(20);
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 /// Longest escape sequence we buffer before giving up and treating it as Esc.
 const MAX_KEY_SEQ: usize = 8;
+/// If a paste stops arriving for this long, its end marker is lost: flush.
+const PASTE_WATCHDOG: Duration = Duration::from_millis(100);
+/// Cap for one pasted text.
+const MAX_PASTE: usize = 1 << 20;
+/// Composer grows from 1 to this many rows.
+const MAX_COMPOSER_ROWS: usize = 6;
 
 /// Every VT mode the TUI can enable, disabled in reverse order. Unsupported
 /// modes are ignored by the terminal, so this is always safe to emit.
@@ -159,6 +165,11 @@ fn wrap_styled(line: &markdown::StyledLine, width: usize) -> Vec<markdown::Style
     out
 }
 
+/// Display columns of a plain string.
+fn display_cols(s: &str) -> usize {
+    markdown::display_width(s)
+}
+
 fn truncate(s: &str, width: usize) -> String {
     s.chars().take(width).collect()
 }
@@ -263,6 +274,14 @@ impl Tui {
     /// Refresh the resident-set number shown in the footer.
     fn refresh_rss(&mut self) {
         self.rss_kb = rss_kb();
+    }
+
+    /// Insert pasted text literally: no byte is interpreted as a key.
+    pub fn insert_text(&mut self, s: &str) {
+        for c in s.chars() {
+            self.input.insert(self.cursor, c);
+            self.cursor += 1;
+        }
     }
 
     pub fn push_stream(&mut self, s: &str) {
@@ -440,13 +459,55 @@ impl Tui {
         prompt
     }
 
-    fn input_offset(&self, cols: usize) -> usize {
-        let avail = cols.saturating_sub(3).max(1);
-        if self.cursor >= avail {
-            self.cursor + 1 - avail
-        } else {
-            0
+    /// Logical composer lines: the input split at real newlines.
+    fn input_lines(&self) -> Vec<String> {
+        let text: String = self.input.iter().collect();
+        let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+        if lines.is_empty() {
+            lines.push(String::new());
         }
+        lines
+    }
+
+    /// (first visible line, number of visible lines): at most 6, following
+    /// the cursor.
+    fn composer_window(&self) -> (usize, usize) {
+        let total = self.input_lines().len();
+        let n = total.min(MAX_COMPOSER_ROWS);
+        let cur = self.cursor_line();
+        let start = if cur < n { 0 } else { cur + 1 - n };
+        (start, n)
+    }
+
+    /// Index of the line that holds the cursor.
+    fn cursor_line(&self) -> usize {
+        self.input[..self.cursor]
+            .iter()
+            .filter(|c| **c == '\n')
+            .count()
+    }
+
+    /// Rendered composer rows, one per logical line of the window.
+    fn composer_rows(&self, cols: usize) -> Vec<String> {
+        let lines = self.input_lines();
+        let (start, n) = self.composer_window();
+        let avail = cols.saturating_sub(2).max(1);
+        (start..start + n)
+            .map(|i| {
+                let l = &lines[i];
+                let mark = if i == 0 {
+                    if self.plan { "◈ " } else { "› " }
+                } else {
+                    "  "
+                };
+                let shown = if display_cols(l) > avail {
+                    l.chars().skip(display_cols(l) - avail).collect()
+                } else {
+                    l.clone()
+                };
+                truncate(&format!("{mark}{shown}"), cols)
+            })
+            .collect()
     }
 
     fn visible(&self, height: usize, width: usize) -> Vec<markdown::StyledLine> {
@@ -534,26 +595,28 @@ impl Tui {
             }],
         };
         out.push(plain(truncate(&self.header, cols)));
-        let height = rows - 3;
+        let (_, n) = self.composer_window();
+        let height = rows - 2 - n;
         out.extend(self.visible(height, cols));
-        let offset = self.input_offset(cols);
-        let input: String = self
-            .input
-            .iter()
-            .skip(offset)
-            .take(cols.saturating_sub(3))
-            .collect();
-        let mark = if self.plan { "◈ " } else { "› " };
-        out.push(plain(truncate(&format!("{mark}{input}"), cols)));
+        for row in self.composer_rows(cols) {
+            out.push(plain(row));
+        }
         out.push(plain(truncate(&self.footer(cols), cols)));
         out
     }
 
     pub fn cursor(&self, rows: usize, cols: usize) -> (usize, usize) {
         let rows = rows.max(3);
-        let offset = self.input_offset(cols);
-        let col = 3 + self.cursor.saturating_sub(offset);
-        (rows - 1, col.min(cols.max(1)))
+        let (start, n) = self.composer_window();
+        let line = self.cursor_line();
+        let col_in_line = self.input[..self.cursor]
+            .iter()
+            .rev()
+            .take_while(|c| **c != '\n')
+            .count();
+        // 1-based ANSI row of the composer line that holds the cursor.
+        let input_row = rows - n + (line - start);
+        (input_row, (3 + col_in_line).min(cols.max(1)))
     }
 
     fn draw(&mut self, term: &mut Terminal) -> io::Result<()> {
@@ -611,6 +674,12 @@ enum In {
     Resize,
 }
 
+/// One decoded input event.
+enum Event {
+    Key(Key),
+    Paste(String),
+}
+
 struct Terminal {
     rows: u16,
     cols: u16,
@@ -651,7 +720,7 @@ impl Terminal {
         let mut term = Terminal { rows: 24, cols: 80 };
         term.update_size();
         let mut out = io::stdout();
-        out.write_all(b"\x1b[?1049h\x1b[?25h\x1b[2J")?;
+        out.write_all(b"\x1b[?1049h\x1b[?25h\x1b[2J\x1b[?2004h")?;
         out.flush()?;
         Ok(term)
     }
@@ -706,29 +775,63 @@ impl Terminal {
         }
     }
 
-    fn read_key(&mut self) -> io::Result<Key> {
+    fn read_event(&mut self) -> io::Result<Event> {
         let mut buf = Vec::with_capacity(8);
         loop {
             if buf.first() == Some(&0x1b) && buf.len() == 1 {
                 // Bare Esc vs the start of a sequence: wait briefly.
                 match transport::wait_fd(0, libc::POLLIN, ESC_WAIT) {
                     Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::TimedOut => return Ok(Key::Esc),
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(Key::CtrlC),
+                    Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                        return Ok(Event::Key(Key::Esc));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                        return Ok(Event::Key(Key::CtrlC));
+                    }
                     Err(e) => return Err(e),
                 }
             }
             match self.read_byte()? {
                 In::Byte(b) => buf.push(b),
-                In::Resize => return Ok(Key::Resize),
+                In::Resize => return Ok(Event::Key(Key::Resize)),
+            }
+            match input::paste_state(&buf) {
+                input::PasteState::Incomplete => continue,
+                input::PasteState::Start => return Ok(Event::Paste(self.read_paste()?)),
+                input::PasteState::No => {}
             }
             if let Some((key, _used)) = parse_key(&buf) {
-                return Ok(key);
+                return Ok(Event::Key(key));
             }
             if buf.len() > MAX_KEY_SEQ {
-                return Ok(Key::Esc);
+                return Ok(Event::Key(Key::Esc));
             }
         }
+    }
+
+    /// Read pasted text up to the end marker, or until the watchdog fires.
+    fn read_paste(&mut self) -> io::Result<String> {
+        let mut text: Vec<u8> = Vec::new();
+        loop {
+            if text.ends_with(input::PASTE_END) {
+                text.truncate(text.len() - input::PASTE_END.len());
+                break;
+            }
+            if text.len() > MAX_PASTE {
+                break;
+            }
+            match transport::wait_fd(0, libc::POLLIN, PASTE_WATCHDOG) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => break, // lost end marker
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
+                Err(e) => return Err(e),
+            }
+            match self.read_byte()? {
+                In::Byte(b) => text.push(b),
+                In::Resize => {}
+            }
+        }
+        Ok(String::from_utf8_lossy(&text).into_owned())
     }
 }
 
@@ -956,8 +1059,12 @@ pub fn run(agent: &mut Agent) -> Result<()> {
     loop {
         tui.set_plan(agent.plan_mode());
         tui.draw(&mut term)?;
-        let key = match term.read_key() {
-            Ok(k) => k,
+        let key = match term.read_event() {
+            Ok(Event::Key(k)) => k,
+            Ok(Event::Paste(text)) => {
+                tui.insert_text(&text);
+                continue;
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.into()),
         };

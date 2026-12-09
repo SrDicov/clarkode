@@ -25,6 +25,31 @@ pub enum Key {
     Resize,
 }
 
+/// Bracketed paste markers (DEC 2004).
+pub const PASTE_START: &[u8] = b"\x1b[200~";
+pub const PASTE_END: &[u8] = b"\x1b[201~";
+
+/// Where a byte prefix stands relative to a bracketed paste.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PasteState {
+    /// Not a paste marker.
+    No,
+    /// Still a prefix of the start marker: keep buffering.
+    Incomplete,
+    /// The start marker is complete: the rest is literal pasted text.
+    Start,
+}
+
+pub fn paste_state(buf: &[u8]) -> PasteState {
+    if buf.starts_with(PASTE_START) && buf.len() >= PASTE_START.len() {
+        PasteState::Start
+    } else if PASTE_START.starts_with(buf) {
+        PasteState::Incomplete
+    } else {
+        PasteState::No
+    }
+}
+
 /// Parse one key from `input`. `None` means the sequence is incomplete.
 pub fn parse_key(input: &[u8]) -> Option<(Key, usize)> {
     let b = *input.first()?;
@@ -93,6 +118,15 @@ mod tests {
             Key::Char(c) => c,
             other => panic!("expected char, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn paste_framing_states() {
+        assert_eq!(paste_state(b"a"), PasteState::No);
+        assert_eq!(paste_state(b"\x1b[20"), PasteState::Incomplete);
+        assert_eq!(paste_state(b"\x1b[200~"), PasteState::Start);
+        assert_eq!(paste_state(b"\x1b[200~hola"), PasteState::Start);
+        assert_eq!(paste_state(b"\x1b[A"), PasteState::No);
     }
 
     #[test]
