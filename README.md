@@ -76,6 +76,36 @@ Ctrl-U/W borra, Ctrl-D sale. Ctrl-Z está deshabilitado dentro de la TUI.
 `/undo` revierte el último turno y lo marca en el log.
 `/clear` archiva el log (se conservan los 10 últimos) y abre sesión nueva.
 
+## Bots (control desde chat)
+
+```sh
+clarkode bot              # canal por defecto: telegram
+clarkode bot telegram     # lista explícita (CLARKODE_CHANNELS=telegram,discord)
+```
+
+Cada mensaje de un usuario permitido se ejecuta como un turno del agente y la
+respuesta se envía de vuelta al chat. Variables de Telegram:
+
+| Variable | Efecto |
+|---|---|
+| `TELEGRAM_BOT_TOKEN` | Obligatoria (BotFather). |
+| `TELEGRAM_ALLOWED_USERS` | Obligatoria: ids de usuario separados por coma, o `*`. Sin ella el bot no arranca. |
+| `TELEGRAM_API_BASE` | Default `https://api.telegram.org` (tests o proxy). |
+| `TELEGRAM_POLL_TIMEOUT_S` | Ventana de long polling, default 25. |
+
+**El allowlist es la frontera de seguridad**: un usuario permitido tiene el
+mismo acceso que el dueño del proceso, `bash` incluido. El modelo y el endpoint
+se configuran con las mismas variables que `ask` (`DEEPSEEK_*`).
+
+`src/channels.rs` tiene un trait `Channel` (poll/send), un adaptador por
+plataforma y un registro (`NAMES` + un `match` en `open()`). Añadir otra
+plataforma es un módulo nuevo y una entrada en el registro; el bucle de
+`main.rs` no cambia.
+
+Cortes declarados: Discord (necesita el gateway WebSocket) y WhatsApp Cloud
+(necesita un servidor de webhooks HTTPS entrante) no están implementados; el
+registro y el trait ya los admiten. Adjuntos (voz, imágenes) tampoco: solo texto.
+
 ## Arquitectura
 
 - `src/core.rs` - `StoredMessage`, `AssistantWire`, `ToolCall`, `ToolOutput`, política de retry pura.
@@ -83,6 +113,7 @@ Ctrl-U/W borra, Ctrl-D sale. Ctrl-Z está deshabilitado dentro de la TUI.
 - `src/transport.rs` - HTTP/1.1 síncrono, chunked, TLS, `poll(2)` + self-pipe de SIGINT.
 - `src/session.rs` - `events.jsonl` append-only, replay tolerante a torn write, result store FIFO.
 - `src/tools.rs` - dispatch estático: `bash`, `read_file`, `list_dir`, `write_file`, `edit_file`.
+- `src/channels.rs` - bots de chat: trait `Channel`, adaptador de Telegram (Bot API oficial) y registro de plataformas.
 - `src/tui.rs` - TUI mínima sobre libc + ANSI (sin ratatui/crossterm): pantalla
   alternativa, modo raw, viewport con scroll, editor de línea e historial.
 

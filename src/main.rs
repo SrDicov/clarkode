@@ -3,6 +3,8 @@
 
 // The local-only build uses a subset of these modules; the rest is the network
 // harness, compiled out by the `tls` feature. Keeping one source avoids a fork.
+#[cfg(feature = "tls")]
+mod channels;
 #[cfg_attr(not(feature = "tls"), allow(dead_code))]
 mod core;
 #[cfg(feature = "tls")]
@@ -122,6 +124,7 @@ fn run() -> Result<()> {
         Some("local") => local_mode(),
         Some("doctor") => doctor_cmd(&args[1..]),
         Some("models") => models_cmd(&args[1..]),
+        Some("bot") => bot_cmd(&args[1..]),
         Some("tui") => tui_cmd(&args[1..]),
         Some("ask") => ask_cmd(&args[1..]),
         None => repl(),
@@ -375,7 +378,17 @@ struct BaseUrl {
 }
 
 #[cfg(feature = "tls")]
-fn parse_base_url(s: &str) -> Result<BaseUrl> {
+/// Scheme, host, port and path prefix of an http(s) URL.
+#[cfg(feature = "tls")]
+pub(crate) struct UrlParts {
+    pub host: String,
+    pub port: u16,
+    pub tls: bool,
+    pub prefix: String,
+}
+
+#[cfg(feature = "tls")]
+pub(crate) fn parse_url(s: &str) -> Result<UrlParts> {
     let (rest, tls, default_port) = if let Some(r) = s.strip_prefix("https://") {
         (r, true, 443u16)
     } else if let Some(r) = s.strip_prefix("http://") {
@@ -400,11 +413,22 @@ fn parse_base_url(s: &str) -> Result<BaseUrl> {
     if host.is_empty() {
         return Err(Error::Config(format!("bad base URL {s}")));
     }
-    Ok(BaseUrl {
+    Ok(UrlParts {
         host: host.to_string(),
         port,
-        path: chat_path(prefix),
         tls,
+        prefix: prefix.trim_end_matches('/').to_string(),
+    })
+}
+
+#[cfg(feature = "tls")]
+fn parse_base_url(s: &str) -> Result<BaseUrl> {
+    let u = parse_url(s)?;
+    Ok(BaseUrl {
+        host: u.host,
+        port: u.port,
+        path: chat_path(&u.prefix),
+        tls: u.tls,
     })
 }
 
@@ -441,7 +465,7 @@ impl BaseUrl {
 
 /// Plain or TLS stream, chosen by the base URL scheme.
 #[cfg(feature = "tls")]
-enum Conn {
+pub(crate) enum Conn {
     Plain(std::net::TcpStream),
     Tls(Box<transport::TlsStream>),
 }
@@ -473,13 +497,23 @@ impl std::io::Write for Conn {
 }
 
 #[cfg(feature = "tls")]
-fn connect_stream_with(base: &BaseUrl, idle: Duration) -> std::io::Result<Conn> {
-    if base.tls {
-        transport::TlsStream::connect(&base.host, base.port, CONNECT_TIMEOUT, idle)
+pub(crate) fn connect_any(
+    host: &str,
+    port: u16,
+    tls: bool,
+    idle: Duration,
+) -> std::io::Result<Conn> {
+    if tls {
+        transport::TlsStream::connect(host, port, CONNECT_TIMEOUT, idle)
             .map(|s| Conn::Tls(Box::new(s)))
     } else {
-        transport::connect_plain(&base.host, base.port, CONNECT_TIMEOUT, idle).map(Conn::Plain)
+        transport::connect_plain(host, port, CONNECT_TIMEOUT, idle).map(Conn::Plain)
     }
+}
+
+#[cfg(feature = "tls")]
+fn connect_stream_with(base: &BaseUrl, idle: Duration) -> std::io::Result<Conn> {
+    connect_any(&base.host, base.port, base.tls, idle)
 }
 
 #[cfg(feature = "tls")]
@@ -983,7 +1017,7 @@ fn exchange<S: std::io::Read + std::io::Write>(
         "POST",
         &base.host,
         &base.path,
-        api_key,
+        Some(api_key),
         Some(content_length),
     ) {
         return retry_or_fatal(e);
@@ -1255,7 +1289,7 @@ fn fetch_models(base: &BaseUrl, api_key: &str) -> Result<Vec<ModelInfo>> {
         "GET",
         &base.host,
         &base.endpoint("/models"),
-        api_key,
+        Some(api_key),
         None,
     )?;
     stream.flush()?;
@@ -1377,6 +1411,68 @@ fn ask_cmd(args: &[String]) -> Result<()> {
     agent.user_turn(&a.prompt, a.image.as_deref(), &mut sink)
 }
 
+/// Drive the agent from chat platforms. The allowlist in the adapter is the
+/// security boundary: an allowed user gets the same bash access as the owner.
+#[cfg(feature = "tls")]
+fn bot_cmd(args: &[String]) -> Result<()> {
+    transport::install()?;
+    let list = match args.first() {
+        Some(list) => list.clone(),
+        None => std::env::var("CLARKODE_CHANNELS").unwrap_or_else(|_| "telegram".into()),
+    };
+    let names: Vec<&str> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if names.is_empty() {
+        return Err(Error::Config("no channel configured".into()));
+    }
+    let mut platforms: Vec<Box<dyn channels::Channel>> = names
+        .iter()
+        .map(|n| channels::open(n))
+        .collect::<Result<_>>()?;
+    let mut agent = Agent::new(
+        default_model(),
+        Effort::High,
+        &session_dir(None),
+        None,
+        None,
+    )?;
+    eprintln!("clarkode: bot en {}", names.join(", "));
+    loop {
+        for platform in &mut platforms {
+            let inbound = match platform.poll() {
+                Ok(v) => v,
+                Err(Error::Io(e))
+                    if e.kind() == std::io::ErrorKind::Interrupted && transport::cancelled() =>
+                {
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
+            for msg in inbound {
+                let mut reply = String::new();
+                let result = {
+                    let mut sink = |ev: AgentEvent| {
+                        if let AgentEvent::Content(s) = ev {
+                            reply.push_str(s);
+                        }
+                    };
+                    agent.user_turn(&msg.text, None, &mut sink)
+                };
+                if let Err(e) = result {
+                    reply.push_str(&format!("· error: {e}"));
+                }
+                if reply.trim().is_empty() {
+                    reply = "· (sin respuesta)".into();
+                }
+                platform.send(msg.chat, &reply)?;
+            }
+        }
+    }
+}
+
 #[cfg(feature = "tls")]
 fn repl() -> Result<()> {
     transport::install()?;
@@ -1427,6 +1523,13 @@ fn tui_cmd(_args: &[String]) -> Result<()> {
 
 #[cfg(not(feature = "tls"))]
 fn ask_cmd(_args: &[String]) -> Result<()> {
+    Err(Error::Config(
+        "this build is local-only (no tls); use: clarkode local".into(),
+    ))
+}
+
+#[cfg(not(feature = "tls"))]
+fn bot_cmd(_args: &[String]) -> Result<()> {
     Err(Error::Config(
         "this build is local-only (no tls); use: clarkode local".into(),
     ))

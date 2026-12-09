@@ -149,7 +149,7 @@ pub fn write_head<W: Write>(
     method: &str,
     host: &str,
     path: &str,
-    api_key: &str,
+    api_key: Option<&str>,
     body_len: Option<u64>,
 ) -> io::Result<()> {
     write!(
@@ -157,10 +157,12 @@ pub fn write_head<W: Write>(
         "{method} {path} HTTP/1.1\r\n\
          Host: {host}\r\n\
          User-Agent: {USER_AGENT}\r\n\
-         Authorization: Bearer {api_key}\r\n\
          Accept: text/event-stream\r\n\
          Accept-Encoding: identity\r\n"
     )?;
+    if let Some(key) = api_key {
+        write!(w, "Authorization: Bearer {key}\r\n")?;
+    }
     if let Some(len) = body_len {
         write!(
             w,
