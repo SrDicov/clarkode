@@ -15,8 +15,9 @@ pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
 pub const MODEL_FLASH: &str = "deepseek-flash";
 pub const MODEL_PRO: &str = "deepseek-v4-pro";
 pub const CHAT_PATH: &str = "/v1/chat/completions";
-/// Read buffer for the SSE stream.
+/// Read buffer for the SSE stream and initial capacity for base64 output.
 const SSE_BUF: usize = 8192;
+const B64_BUF: usize = 8192;
 
 pub fn validate_model(model: &str) -> Result<()> {
     match model {
@@ -528,7 +529,7 @@ pub fn write_image_data<W: Write>(w: &mut W, img: &ImageRef) -> Result<()> {
     const CHUNK: usize = 6 * 1024; // multiple of 3: no padding mid-stream
     let mut f = std::fs::File::open(&img.path)?;
     let mut buf = [0u8; CHUNK];
-    let mut enc = Vec::with_capacity(8192);
+    let mut enc = Vec::with_capacity(B64_BUF);
     let mut total = 0u64;
     loop {
         let n = f.read(&mut buf)?;

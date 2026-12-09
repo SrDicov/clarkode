@@ -13,8 +13,13 @@ use crate::core::{
 };
 
 const KEEP_ARCHIVES: usize = 10;
-/// Append-only log name inside a session directory.
+/// Fixed layout of a session directory.
 pub const LOG_FILE: &str = "events.jsonl";
+const LOCK_FILE: &str = ".lock";
+const RESULTS_DIR: &str = "results";
+const TMP_DIR: &str = "tmp";
+/// Copy buffer for streaming a result into the store.
+const COPY_BUF: usize = 64 * 1024;
 
 /// Bytes already persisted in a session's log (0 if it does not exist).
 pub fn log_len(dir: &Path) -> u64 {
@@ -156,7 +161,7 @@ fn open_log(path: &Path) -> Result<File> {
 /// One writer per session directory. The lock lives on a fixed file so it
 /// survives /clear rotating events.jsonl.
 fn lock_session(dir: &Path) -> Result<File> {
-    let path = dir.join(".lock");
+    let path = dir.join(LOCK_FILE);
     let lock = OpenOptions::new()
         .create(true)
         .write(true)
@@ -176,7 +181,7 @@ fn lock_session(dir: &Path) -> Result<File> {
 /// Whether a process holds the session lock. Opens a second handle and probes
 /// `flock` without blocking; a missing `.lock` means the session is free.
 pub fn lock_is_held(dir: &Path) -> bool {
-    let path = dir.join(".lock");
+    let path = dir.join(LOCK_FILE);
     let Ok(f) = OpenOptions::new().read(true).write(true).open(&path) else {
         return false;
     };
@@ -195,9 +200,9 @@ impl Session {
     }
 
     pub fn open_with_budget(dir: &Path, results_budget: u64) -> Result<Session> {
-        let results = dir.join("results");
+        let results = dir.join(RESULTS_DIR);
         std::fs::create_dir_all(&results)?;
-        std::fs::create_dir_all(dir.join("tmp"))?;
+        std::fs::create_dir_all(dir.join(TMP_DIR))?;
         let log_path = dir.join(LOG_FILE);
         let messages = replay(&log_path)?;
         let seq = messages.last().map(|m| m.seq + 1).unwrap_or(1);
@@ -407,7 +412,7 @@ impl Session {
     }
 
     fn result_path(&self, id: u64) -> PathBuf {
-        self.dir.join("results").join(format!("{id}.txt"))
+        self.dir.join(RESULTS_DIR).join(format!("{id}.txt"))
     }
 
     fn commit_result(&mut self, id: u64, size: u64) -> Result<u64> {
@@ -422,7 +427,7 @@ impl Session {
         let id = self.next_result;
         let path = self.result_path(id);
         let mut f = File::create(&path)?;
-        let mut buf = [0u8; 64 * 1024];
+        let mut buf = [0u8; COPY_BUF];
         let mut size = 0u64;
         loop {
             let n = r.read(&mut buf)?;
@@ -481,7 +486,7 @@ impl Session {
                 return Ok(());
             }
             let mut files: Vec<(u64, u64)> = Vec::new();
-            for entry in std::fs::read_dir(self.dir.join("results"))? {
+            for entry in std::fs::read_dir(self.dir.join(RESULTS_DIR))? {
                 let entry = entry?;
                 if let Some(id) = entry
                     .file_name()

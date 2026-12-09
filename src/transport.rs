@@ -152,6 +152,10 @@ pub fn write_head<W: Write>(
     )
 }
 
+/// Chunk copied between the socket/TLS layer and the caller's buffer.
+#[cfg(feature = "tls")]
+const READ_BUF: usize = 4096;
+
 /// Longest single header line and whole head we accept.
 #[cfg(feature = "tls")]
 const MAX_HEAD_LINE: usize = 8 * 1024;
@@ -331,7 +335,7 @@ impl<R: BufRead> Read for Body<'_, R> {
 #[cfg(feature = "tls")]
 pub fn read_body_capped<R: Read>(r: &mut R, max: usize) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
-    let mut buf = [0u8; 4096];
+    let mut buf = [0u8; READ_BUF];
     loop {
         let n = r.read(&mut buf)?;
         if n == 0 {

@@ -32,6 +32,8 @@ use crate::deepseek::{Effort, MODEL_FLASH, MODEL_PRO};
 use crate::session::Session;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Session root used when no --session / CLARKODE_SESSION is given.
+const DEFAULT_SESSION_DIR: &str = ".clarkode";
 /// Cap for the system prompt (AGENTS.md / --system-file): it rides every request.
 #[cfg(feature = "tls")]
 const MAX_SYSTEM_FILE: usize = 64 * 1024;
@@ -52,7 +54,7 @@ fn base_url_env() -> String {
 }
 
 fn sessions_root() -> PathBuf {
-    PathBuf::from(".clarkode").join("sessions")
+    PathBuf::from(DEFAULT_SESSION_DIR).join("sessions")
 }
 
 #[cfg(feature = "tls")]
@@ -141,7 +143,7 @@ fn session_dir(name: Option<&str>) -> PathBuf {
     }
     match name {
         Some(n) => named_session_dir(n),
-        None => PathBuf::from(".clarkode"),
+        None => PathBuf::from(DEFAULT_SESSION_DIR),
     }
 }
 
@@ -256,11 +258,12 @@ fn plan_denied(name: &str) -> bool {
 
 #[cfg(feature = "tls")]
 fn parse_model(s: &str) -> Result<String> {
-    let m = match s {
-        "flash" => MODEL_FLASH,
-        "pro" => MODEL_PRO,
-        other => other,
-    };
+    const ALIASES: &[(&str, &str)] = &[("flash", MODEL_FLASH), ("pro", MODEL_PRO)];
+    let m = ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == s)
+        .map(|(_, model)| *model)
+        .unwrap_or(s);
     deepseek::validate_model(m)?;
     Ok(m.to_string())
 }
