@@ -32,6 +32,11 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 /// Longest escape sequence we buffer before giving up and treating it as Esc.
 const MAX_KEY_SEQ: usize = 8;
 
+/// Every VT mode the TUI can enable, disabled in reverse order. Unsupported
+/// modes are ignored by the terminal, so this is always safe to emit.
+const TEARDOWN: &[u8] =
+    b"\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[<u\x1b[?2026l\x1b[?1049l\x1b[?25h\r\n";
+
 /// Original termios, shared with the panic hook: with `panic = "abort"` the
 /// `Drop` guard never runs, so the hook is the only chance to restore the tty.
 static ORIG_TERMIOS: std::sync::Mutex<Option<libc::termios>> = std::sync::Mutex::new(None);
@@ -53,11 +58,14 @@ fn restore_terminal_fds(out_fd: libc::c_int, tty_fd: libc::c_int) {
         // SAFETY: `orig` came from tcgetattr on this tty.
         unsafe { libc::tcsetattr(tty_fd, libc::TCSANOW, &orig) };
     }
-    let escape = b"\x1b[?1049l\x1b[?25h\r\n";
     // SAFETY: async-signal-safe write(2) of a static buffer; no allocation and
     // no Rust stdio lock, so it is safe inside a panic hook.
     unsafe {
-        libc::write(out_fd, escape.as_ptr() as *const libc::c_void, escape.len());
+        libc::write(
+            out_fd,
+            TEARDOWN.as_ptr() as *const libc::c_void,
+            TEARDOWN.len(),
+        );
     }
 }
 
@@ -188,6 +196,7 @@ pub struct Tui {
     metrics: crate::core::Metrics,
     plan: bool,
     rss_kb: u64,
+    frame_buf: String,
     draw_error: Option<io::Error>,
 }
 
@@ -208,6 +217,7 @@ impl Tui {
             metrics: crate::core::Metrics::default(),
             plan: false,
             rss_kb: 0,
+            frame_buf: String::new(),
             draw_error: None,
         }
     }
@@ -552,7 +562,14 @@ impl Tui {
         let (rows, cols) = (rows as usize, cols as usize);
         self.cols = cols;
         let frame = self.frame_styled(rows, cols);
-        let mut out = String::with_capacity(rows * (cols + 16) + 32);
+        // Synchronized output: the terminal paints the frame atomically.
+        // Unknown private modes are ignored, so no capability query is needed.
+        let sync = std::env::var_os("CLARKODE_SYNC").is_none_or(|v| v != "0");
+        let mut out = std::mem::take(&mut self.frame_buf);
+        out.clear();
+        if sync {
+            out.push_str("\x1b[?2026h");
+        }
         out.push_str("\x1b[H");
         for (i, line) in frame.iter().enumerate() {
             if i == 0 {
@@ -580,7 +597,12 @@ impl Tui {
         out.push_str("\x1b[J");
         let (r, c) = self.cursor(rows, cols);
         out.push_str(&format!("\x1b[{r};{c}H"));
-        term.write_all(out.as_bytes())
+        if sync {
+            out.push_str("\x1b[?2026l");
+        }
+        let res = term.write_all(out.as_bytes());
+        self.frame_buf = out;
+        res
     }
 }
 
@@ -1125,8 +1147,10 @@ mod tests {
         let mut buf = [0u8; 64];
         let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
         assert!(n > 0, "escape written");
+        // The pty rewrites the final \n as \r\n (ONLCR), so compare the body.
+        let body = &TEARDOWN[..TEARDOWN.len() - 2];
         assert!(
-            buf[..n as usize].starts_with(b"\x1b[?1049l\x1b[?25h"),
+            buf[..n as usize].starts_with(body),
             "{:?}",
             &buf[..n as usize]
         );
@@ -1195,7 +1219,12 @@ mod tests {
         let mut buf = [0u8; 64];
         let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
         assert!(n > 0);
-        assert!(buf[..n as usize].starts_with(b"\x1b[?1049l\x1b[?25h"));
+        let body = &TEARDOWN[..TEARDOWN.len() - 2];
+        assert!(
+            buf[..n as usize].starts_with(body),
+            "hook emits the full teardown: {:?}",
+            &buf[..n as usize]
+        );
         unsafe {
             libc::close(master);
             libc::close(slave);

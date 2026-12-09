@@ -127,7 +127,7 @@ fn run() -> Result<()> {
         Some("bot") => bot_cmd(&args[1..]),
         Some("tui") => tui_cmd(&args[1..]),
         Some("ask") => ask_cmd(&args[1..]),
-        None => repl(),
+        None => default_mode(),
         Some(other) => Err(Error::Config(format!(
             "unknown command {other}; use: clarkode [ask <prompt> | local | --version]"
         ))),
@@ -1508,44 +1508,53 @@ fn bot_cmd(args: &[String]) -> Result<()> {
 }
 
 #[cfg(feature = "tls")]
-fn repl() -> Result<()> {
-    transport::install()?;
-    let model = default_model();
-    let mut agent = Agent::new(model, Effort::High, &session_dir(None), None, None)?;
-    let mut sink = cli_sink();
-    let stdin = std::io::stdin();
-    let mut line = String::new();
-    'prompt: loop {
-        eprint!("> ");
-        // Canonical read_line retries EINTR, so wait for input or Ctrl-C first.
-        loop {
-            match transport::wait_fd(0, libc::POLLIN, Duration::from_secs(1)) {
-                Ok(()) => break,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                    transport::reset_cancel();
-                    eprintln!();
-                    continue 'prompt;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-        line.clear();
-        if stdin.read_line(&mut line)? == 0 {
-            break;
-        }
-        let text = line.trim();
-        if text.is_empty() {
-            continue;
-        }
-        if text == "/exit" || text == "/quit" {
-            break;
-        }
-        if let Err(e) = agent.user_turn(text, None, &mut sink) {
-            eprintln!("clarkode: {e}");
-        }
+fn is_tty(fd: libc::c_int) -> bool {
+    // SAFETY: isatty only inspects the descriptor number.
+    unsafe { libc::isatty(fd) == 1 }
+}
+
+/// No subcommand: the TUI on a terminal, one-shot when piped.
+#[cfg(feature = "tls")]
+fn default_mode() -> Result<()> {
+    if is_tty(0) && is_tty(1) {
+        tui_cmd(&[])
+    } else {
+        pipe_mode()
     }
-    Ok(())
+}
+
+#[cfg(not(feature = "tls"))]
+fn default_mode() -> Result<()> {
+    Err(Error::Config(
+        "this build is local-only (no tls); use: clarkode local".into(),
+    ))
+}
+
+/// Cap for a prompt read from stdin.
+#[cfg(feature = "tls")]
+const MAX_PIPE_PROMPT: u64 = 1 << 20;
+
+/// One-shot mode for pipes: stdin is the prompt, the answer goes to stdout.
+#[cfg(feature = "tls")]
+fn pipe_mode() -> Result<()> {
+    transport::install()?;
+    let mut prompt = String::new();
+    std::io::stdin()
+        .take(MAX_PIPE_PROMPT)
+        .read_to_string(&mut prompt)?;
+    if prompt.trim().is_empty() {
+        eprintln!("clarkode: usage: clarkode [ask <prompt> | tui | local | doctor | models | bot]");
+        std::process::exit(2);
+    }
+    let mut agent = Agent::new(
+        default_model(),
+        Effort::High,
+        &session_dir(None),
+        None,
+        None,
+    )?;
+    let mut sink = cli_sink();
+    agent.user_turn(prompt.trim(), None, &mut sink)
 }
 
 #[cfg(not(feature = "tls"))]
@@ -1571,13 +1580,6 @@ fn bot_cmd(_args: &[String]) -> Result<()> {
 
 #[cfg(not(feature = "tls"))]
 fn models_cmd(_args: &[String]) -> Result<()> {
-    Err(Error::Config(
-        "this build is local-only (no tls); use: clarkode local".into(),
-    ))
-}
-
-#[cfg(not(feature = "tls"))]
-fn repl() -> Result<()> {
     Err(Error::Config(
         "this build is local-only (no tls); use: clarkode local".into(),
     ))
