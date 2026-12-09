@@ -363,13 +363,18 @@ impl Tui {
                     self.push_block(Block::plain(line));
                 }
             }
-            media::Preview::Card(card) => self.push_block(Block::plain(markdown::StyledLine {
-                spans: vec![markdown::Span {
-                    link: None,
-                    style: Style::Dim,
-                    text: card,
-                }],
-            })),
+            media::Preview::Card(card) => {
+                // A clickable file:// link where the terminal supports OSC 8.
+                let abs = std::fs::canonicalize(path.trim())
+                    .unwrap_or_else(|_| std::path::PathBuf::from(path.trim()));
+                self.push_block(Block::plain(markdown::StyledLine {
+                    spans: vec![markdown::Span {
+                        style: Style::Dim,
+                        text: card,
+                        link: Some(format!("file://{}", abs.display())),
+                    }],
+                }));
+            }
         }
     }
 
@@ -1509,6 +1514,25 @@ mod tests {
             press: true,
             motion: false,
         }
+    }
+
+    #[test]
+    fn media_cards_link_to_the_file() {
+        let mut t = Tui::new("h".into());
+        t.show_media("/tmp/clarkode-no-such-file.jpg", 10);
+        let span = &t.display.back().unwrap().lines[0].spans[0];
+        assert_eq!(
+            span.link.as_deref(),
+            Some("file:///tmp/clarkode-no-such-file.jpg")
+        );
+        assert!(span.text.contains("no-such-file.jpg"), "{}", span.text);
+        // An empty argument is a usage message, not a card.
+        t.show_media("  ", 10);
+        assert!(
+            t.display.back().unwrap().lines[0].spans[0]
+                .text
+                .contains("uso:")
+        );
     }
 
     #[test]
