@@ -464,8 +464,9 @@ impl Session {
                 }
             }
             files.sort_unstable();
-            // ponytail: a single result larger than the budget is kept; upgrade by
-            // spilling oversized results in chunks or rejecting them at the tool.
+            // ponytail: a single result larger than the budget is kept whole;
+            // upgrade by splitting it into budget-sized chunks or rejecting it
+            // at the tool boundary before storing.
             let Some(&(id, size)) = files.iter().find(|(id, _)| *id + 1 < self.next_result) else {
                 return Ok(());
             };
@@ -740,7 +741,14 @@ mod tests {
         assert!(Session::open(&dir).is_err(), "lock survives the rewrite");
         drop(s);
         let s = Session::open(&dir).unwrap();
-        assert_eq!(s.messages.len(), 5);
+        assert_eq!(s.messages.len(), 5, "replay after compaction");
+        let wires: Vec<String> = s
+            .messages
+            .iter()
+            .map(|m| String::from_utf8(m.wire.to_vec()).unwrap())
+            .collect();
+        assert_eq!(wires[0], "mensaje-015-xxxxxxxxxxxxxxxxxxxxxxxx");
+        assert_eq!(wires[4], "mensaje-019-xxxxxxxxxxxxxxxxxxxxxxxx");
         std::fs::remove_dir_all(&dir).ok();
     }
 

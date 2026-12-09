@@ -76,6 +76,16 @@ Ctrl-U/W borra, Ctrl-D sale. Ctrl-Z está deshabilitado dentro de la TUI.
 - `reasoning_content` se conserva en el sub-turno de tools y se suelta al
   siguiente turno de usuario: ahorra RAM, pero puede costar cache hit.
 
+## Fuera de v1.0.0 (cortes declarados)
+
+| Corte | Razón | Coste de cerrarlo |
+|---|---|---|
+| aarch64 verificado | El target no está instalado y el gate no permite instalar toolchains. El código no tiene asm propio. | `rustup target add aarch64-unknown-linux-musl` + linker musl. |
+| MCP echo | Añade JSON-RPC + framing stdio (~200 líneas) sin usuario real. | Cliente MCP mínimo + servidor de eco de test. |
+| Cancelación con fixture determinista | Verificada en pty (turno cancelado, TUI usable, historial válido), no con servidor de fixtures. | Un fixture más con el caso cancelado. |
+| Medición en VPS de 128 MB | Requiere acceso al VPS. | Copiar el binario y `/usr/bin/time -v`. |
+| Smoke live en CI | Requiere `DEEPSEEK_API_KEY`; no se commitea una clave. | Variable de entorno en CI. |
+
 ## Métricas medidas (x86_64-unknown-linux-musl, release)
 
 - Binario estático stripped: **~1,6 MiB** (objetivo <2 MiB, límite 5 MiB).

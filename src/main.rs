@@ -534,42 +534,14 @@ impl Agent {
         &mut self,
         sink: &mut dyn FnMut(AgentEvent<'_>),
     ) -> Result<(core::AssistantWire, Vec<core::ToolCall>, core::Usage)> {
-        let mut attempt = 0u8;
-        loop {
-            let len = deepseek::request_len(
-                &self.system_json,
-                &self.session.messages,
-                tools::TOOLS_JSON,
-                &self.model,
-                self.effort,
-            );
-            match self.send_once(len, sink)? {
-                Sent::Done(w, c, u) => return Ok((w, c, u)),
-                Sent::Retry { status, after, msg } => {
-                    match core::retry_decision(status, after, true, attempt) {
-                        core::Retry::After(d) => {
-                            sink(AgentEvent::Status(&format!("{msg}; retry in {d:?}")));
-                            let until = Instant::now() + d;
-                            while Instant::now() < until {
-                                if transport::cancelled() {
-                                    return Err(Error::Cancelled);
-                                }
-                                std::thread::sleep(
-                                    Duration::from_millis(100)
-                                        .min(until.saturating_duration_since(Instant::now())),
-                                );
-                            }
-                            attempt += 1;
-                        }
-                        core::Retry::Never => {
-                            return Err(Error::Api(format!(
-                                "giving up after {attempt} retries: {msg}"
-                            )));
-                        }
-                    }
-                }
-            }
-        }
+        let len = deepseek::request_len(
+            &self.system_json,
+            &self.session.messages,
+            tools::TOOLS_JSON,
+            &self.model,
+            self.effort,
+        );
+        with_retry(|s| self.send_once(len, s), sink)
     }
 
     fn send_once(
@@ -602,6 +574,46 @@ impl Agent {
                 })
             },
         )
+    }
+}
+
+/// Retry policy loop, independent of the agent so it is testable with fixtures.
+#[cfg(feature = "tls")]
+fn with_retry<F>(
+    mut send: F,
+    sink: &mut dyn FnMut(AgentEvent<'_>),
+) -> Result<(core::AssistantWire, Vec<core::ToolCall>, core::Usage)>
+where
+    F: FnMut(&mut dyn FnMut(AgentEvent<'_>)) -> Result<Sent>,
+{
+    let mut attempt = 0u8;
+    loop {
+        match send(sink)? {
+            Sent::Done(wire, calls, usage) => return Ok((wire, calls, usage)),
+            Sent::Retry { status, after, msg } => {
+                match core::retry_decision(status, after, true, attempt) {
+                    core::Retry::After(d) => {
+                        sink(AgentEvent::Status(&format!("{msg}; retry in {d:?}")));
+                        let until = Instant::now() + d;
+                        while Instant::now() < until {
+                            if transport::cancelled() {
+                                return Err(Error::Cancelled);
+                            }
+                            std::thread::sleep(
+                                Duration::from_millis(10)
+                                    .min(until.saturating_duration_since(Instant::now())),
+                            );
+                        }
+                        attempt += 1;
+                    }
+                    core::Retry::Never => {
+                        return Err(Error::Api(format!(
+                            "giving up after {attempt} retries: {msg}"
+                        )));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1153,5 +1165,86 @@ mod tests {
             "reasoning must be dropped at the next user turn"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn e2e_retry_after_429_then_success() {
+        use std::io::Read as _;
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").unwrap());
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let server = {
+            let listener = listener.clone();
+            let seen = seen.clone();
+            std::thread::spawn(move || {
+                for attempt in 0..2 {
+                    let (mut sock, _) = listener.accept().unwrap();
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    // drain the request
+                    let mut s = sock.try_clone().unwrap();
+                    let mut r = BufReader::new(&mut s);
+                    let mut len = 0usize;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        r.read_line(&mut line).unwrap();
+                        if line == "\r\n" || line == "\n" || line.is_empty() {
+                            break;
+                        }
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0u8; len];
+                    r.read_exact(&mut body).unwrap();
+                    if attempt == 0 {
+                        let body = r#"{"error":{"message":"slow down"}}"#;
+                        write!(sock, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                    } else {
+                        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                        write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{sse}", sse.len()).unwrap();
+                    }
+                    sock.flush().unwrap();
+                }
+            })
+        };
+        let base = BaseUrl {
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            path: deepseek::CHAT_PATH.into(),
+        };
+        let mut statuses = Vec::new();
+        let out = with_retry(
+            |_sink| {
+                let sock = TcpStream::connect(addr).unwrap();
+                let len =
+                    deepseek::request_len(b"{}", &[], tools::TOOLS_JSON, MODEL_FLASH, Effort::High);
+                exchange(
+                    sock,
+                    &base,
+                    "k",
+                    b"{}",
+                    &[],
+                    MODEL_FLASH,
+                    Effort::High,
+                    len,
+                    &mut |_d| {},
+                )
+            },
+            &mut |ev| {
+                if let AgentEvent::Status(s) = ev {
+                    statuses.push(s.to_string());
+                }
+            },
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(seen.load(Ordering::SeqCst), 2, "one retry");
+        assert!(statuses.iter().any(|s| s.contains("retry")), "{statuses:?}");
+        assert_eq!(&*out.0.body_json, br#""content":"ok""#);
     }
 }
