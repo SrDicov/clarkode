@@ -13,6 +13,56 @@ use crate::core::{
 };
 
 const KEEP_ARCHIVES: usize = 10;
+
+/// Cumulative API usage of a session, persisted in the log so it survives
+/// restarts and /session switches.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UsageTotals {
+    pub in_tokens: u64,
+    pub out_tokens: u64,
+    pub cache_hit: u64,
+    pub cache_miss: u64,
+    pub cost_usd: f64,
+}
+
+#[derive(Deserialize)]
+struct UsageLine {
+    kind: String,
+    #[serde(default, rename = "in")]
+    in_tokens: u64,
+    #[serde(default)]
+    out: u64,
+    #[serde(default)]
+    hit: u64,
+    #[serde(default)]
+    miss: u64,
+    #[serde(default)]
+    cost: f64,
+}
+
+/// Sum every usage record in the log. Metrics are not correctness-critical:
+/// an unparsable line is skipped instead of failing the session.
+fn replay_usage(path: &Path) -> UsageTotals {
+    let mut t = UsageTotals::default();
+    let Ok(f) = File::open(path) else {
+        return t;
+    };
+    for line in BufReader::new(f)
+        .split(b'\n')
+        .map_while(std::result::Result::ok)
+    {
+        if let Ok(u) = serde_json::from_slice::<UsageLine>(&line)
+            && u.kind == "usage"
+        {
+            t.in_tokens += u.in_tokens;
+            t.out_tokens += u.out;
+            t.cache_hit += u.hit;
+            t.cache_miss += u.miss;
+            t.cost_usd += u.cost;
+        }
+    }
+    t
+}
 /// Fixed layout of a session directory.
 pub const LOG_FILE: &str = "events.jsonl";
 const LOCK_FILE: &str = ".lock";
@@ -39,6 +89,7 @@ pub struct Session {
     results_budget: u64,
     history_bytes: u64,
     history_limit: u64,
+    pub usage: UsageTotals,
 }
 
 pub fn mime_for(path: &Path) -> Box<str> {
@@ -246,6 +297,7 @@ impl Session {
             .iter()
             .map(|m| (m.wire.len() + m.reasoning.as_ref().map(|r| r.len()).unwrap_or(0)) as u64)
             .sum();
+        let usage = replay_usage(&log_path);
         Ok(Session {
             dir: dir.to_path_buf(),
             seq,
@@ -257,6 +309,7 @@ impl Session {
             results_budget,
             history_bytes,
             history_limit: MAX_HISTORY_BYTES,
+            usage,
         })
     }
 
@@ -315,6 +368,7 @@ impl Session {
         self.messages.clear();
         self.seq = 1;
         self.history_bytes = 0;
+        self.usage = UsageTotals::default();
         Ok(archived)
     }
 
@@ -382,6 +436,26 @@ impl Session {
 
     pub fn history_bytes(&self) -> u64 {
         self.history_bytes
+    }
+
+    /// Append a usage record and fold it into the session totals.
+    pub fn record_usage(&mut self, u: &crate::core::Usage, cost_usd: f64) -> Result<()> {
+        let input = if u.cache_hit + u.cache_miss > 0 {
+            u.cache_hit + u.cache_miss
+        } else {
+            u.prompt_tokens
+        };
+        let line = format!(
+            "{{\"seq\":0,\"kind\":\"usage\",\"in\":{input},\"out\":{},\"hit\":{},\"miss\":{},\"cost\":{cost_usd:.9}}}\n",
+            u.completion_tokens, u.cache_hit, u.cache_miss
+        );
+        self.log.write_all(line.as_bytes())?;
+        self.usage.in_tokens += input as u64;
+        self.usage.out_tokens += u.completion_tokens as u64;
+        self.usage.cache_hit += u.cache_hit as u64;
+        self.usage.cache_miss += u.cache_miss as u64;
+        self.usage.cost_usd += cost_usd;
+        Ok(())
     }
 
     pub fn history_limit(&self) -> u64 {
@@ -673,6 +747,31 @@ mod tests {
         drop(held);
         rename_session(&root, "nueva", "libre").unwrap();
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn usage_totals_survive_reopen() {
+        let dir = tmpdir("usage");
+        let u = crate::core::Usage {
+            prompt_tokens: 150,
+            completion_tokens: 20,
+            reasoning_tokens: 0,
+            cache_hit: 100,
+            cache_miss: 50,
+        };
+        {
+            let mut s = Session::open(&dir).unwrap();
+            s.record_usage(&u, 0.000_25).unwrap();
+            s.record_usage(&u, 0.000_25).unwrap();
+            s.sync().unwrap();
+        }
+        let s = Session::open(&dir).unwrap();
+        assert_eq!(s.usage.in_tokens, 300);
+        assert_eq!(s.usage.out_tokens, 40);
+        assert_eq!(s.usage.cache_hit, 200);
+        assert_eq!(s.usage.cache_miss, 100);
+        assert!((s.usage.cost_usd - 0.0005).abs() < 1e-12);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

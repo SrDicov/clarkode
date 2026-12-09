@@ -159,6 +159,18 @@ impl ToolOutput {
     }
 }
 
+/// Live session counters for the footer and /status. Pure data.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Metrics {
+    pub context_tokens: u32,
+    pub speed_tps: f64,
+    pub in_tokens: u64,
+    pub out_tokens: u64,
+    pub cache_hit: u64,
+    pub cache_miss: u64,
+    pub cost_usd: f64,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
     pub prompt_tokens: u32,

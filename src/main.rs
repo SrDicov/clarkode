@@ -80,6 +80,7 @@ pub enum AgentEvent<'a> {
     ToolStart(&'a str),
     ToolDone { ok: bool, preview: &'a str },
     Usage(core::Usage),
+    Metrics(core::Metrics),
     TurnDone,
 }
 
@@ -427,7 +428,12 @@ fn tool_result_wire(id: &str, content: &str) -> Box<[u8]> {
 
 #[cfg(feature = "tls")]
 enum Sent {
-    Done(core::AssistantWire, Vec<core::ToolCall>, core::Usage),
+    Done(
+        core::AssistantWire,
+        Vec<core::ToolCall>,
+        core::Usage,
+        Option<f64>,
+    ),
     Retry {
         status: Option<u16>,
         after: Option<u64>,
@@ -446,6 +452,7 @@ struct Agent {
     last_usage: Option<core::Usage>,
     cache_hit_total: u64,
     cache_miss_total: u64,
+    metrics: core::Metrics,
     plan_mode: bool,
 }
 
@@ -481,6 +488,7 @@ impl Agent {
         sys.extend_from_slice(br#"{"role":"system","content":"#);
         core::json_escape_into(&system, &mut sys);
         sys.push(b'}');
+        let usage = session.usage;
         Ok(Agent {
             session,
             system_json: sys.into_boxed_slice(),
@@ -489,8 +497,16 @@ impl Agent {
             base,
             api_key,
             last_usage: None,
-            cache_hit_total: 0,
-            cache_miss_total: 0,
+            cache_hit_total: usage.cache_hit,
+            cache_miss_total: usage.cache_miss,
+            metrics: core::Metrics {
+                in_tokens: usage.in_tokens,
+                out_tokens: usage.out_tokens,
+                cache_hit: usage.cache_hit,
+                cache_miss: usage.cache_miss,
+                cost_usd: usage.cost_usd,
+                ..core::Metrics::default()
+            },
             plan_mode: false,
         })
     }
@@ -522,10 +538,6 @@ impl Agent {
 
     fn set_plan_mode(&mut self, on: bool) {
         self.plan_mode = on;
-    }
-
-    fn session_stats(&self) -> (u64, u64) {
-        (self.session.history_bytes(), self.session.history_limit())
     }
 
     fn session_list(&self) -> Result<String> {
@@ -571,6 +583,7 @@ impl Agent {
             return Ok(format!("ya estás en la sesión {label}"));
         }
         self.session = Session::open(&target)?;
+        self.reseed_metrics();
         Ok(format!("sesión: {label}"))
     }
 
@@ -597,12 +610,27 @@ impl Agent {
             )));
         }
         self.session = Session::open(&target)?;
+        self.reseed_metrics();
         Ok(format!("sesión nueva: {name}"))
     }
 
     fn clear(&mut self) -> Result<String> {
         let archived = self.session.clear()?;
+        self.reseed_metrics();
         Ok(archived.display().to_string())
+    }
+
+    /// In-memory counters mirror the session totals; reset after they change.
+    fn reseed_metrics(&mut self) {
+        let u = self.session.usage;
+        self.metrics = core::Metrics {
+            in_tokens: u.in_tokens,
+            out_tokens: u.out_tokens,
+            cache_hit: u.cache_hit,
+            cache_miss: u.cache_miss,
+            cost_usd: u.cost_usd,
+            ..core::Metrics::default()
+        };
     }
 
     fn compact(&mut self) -> Result<usize> {
@@ -621,12 +649,13 @@ impl Agent {
         let total = self.cache_hit_total + self.cache_miss_total;
         let pct = (self.cache_hit_total * 100).checked_div(total).unwrap_or(0);
         format!(
-            "model {} · effort {} · plan {} · {} msgs · {:.1} KiB historia · cache sesión {}/{} ({pct}%) · último turno: prompt {} (cache {}/{})",
+            "model {} · effort {} · plan {} · {} msgs · {:.1}/{:.1} KiB historia · cache sesión {}/{} ({pct}%) · último turno: prompt {} (cache {}/{})",
             self.model,
             self.effort.as_str(),
             if self.plan_mode { "on" } else { "off" },
             self.session.messages.len(),
             self.session.history_bytes() as f64 / 1024.0,
+            self.session.history_limit() as f64 / 1024.0,
             self.cache_hit_total,
             total,
             usage.prompt_tokens,
@@ -646,11 +675,29 @@ impl Agent {
         let msg = user_message(prompt, image, &self.model)?;
         self.session.append(msg)?;
         loop {
-            let (wire, calls, usage) = self.request(sink)?;
+            let (wire, calls, usage, speed) = self.request(sink)?;
             self.cache_hit_total += usage.cache_hit as u64;
             self.cache_miss_total += usage.cache_miss as u64;
             self.last_usage = Some(usage);
+            let m = &mut self.metrics;
+            m.context_tokens = usage.prompt_tokens;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let cost = deepseek::cost_usd(&self.model, deepseek::is_peak_utc(now), &usage);
+            self.session.record_usage(&usage, cost)?;
+            m.in_tokens = self.session.usage.in_tokens;
+            m.out_tokens = self.session.usage.out_tokens;
+            m.cache_hit = self.session.usage.cache_hit;
+            m.cache_miss = self.session.usage.cache_miss;
+            m.cost_usd = self.session.usage.cost_usd;
+            if let Some(tps) = speed {
+                m.speed_tps = tps;
+            }
+            let snapshot = *m;
             sink(AgentEvent::Usage(usage));
+            sink(AgentEvent::Metrics(snapshot));
             self.session.append(StoredMessage {
                 seq: 0,
                 role: Role::Assistant,
@@ -707,7 +754,12 @@ impl Agent {
     fn request(
         &mut self,
         sink: &mut dyn FnMut(AgentEvent<'_>),
-    ) -> Result<(core::AssistantWire, Vec<core::ToolCall>, core::Usage)> {
+    ) -> Result<(
+        core::AssistantWire,
+        Vec<core::ToolCall>,
+        core::Usage,
+        Option<f64>,
+    )> {
         let len = deepseek::request_len(
             &self.system_json,
             &self.session.messages,
@@ -756,14 +808,19 @@ impl Agent {
 fn with_retry<F>(
     mut send: F,
     sink: &mut dyn FnMut(AgentEvent<'_>),
-) -> Result<(core::AssistantWire, Vec<core::ToolCall>, core::Usage)>
+) -> Result<(
+    core::AssistantWire,
+    Vec<core::ToolCall>,
+    core::Usage,
+    Option<f64>,
+)>
 where
     F: FnMut(&mut dyn FnMut(AgentEvent<'_>)) -> Result<Sent>,
 {
     let mut attempt = 0u8;
     loop {
         match send(sink)? {
-            Sent::Done(wire, calls, usage) => return Ok((wire, calls, usage)),
+            Sent::Done(wire, calls, usage, speed) => return Ok((wire, calls, usage, speed)),
             Sent::Retry { status, after, msg } => {
                 match core::retry_decision(status, after, true, attempt) {
                     core::Retry::After(d) => {
@@ -870,6 +927,7 @@ fn exchange<S: std::io::Read + std::io::Write>(
     let mut acc = deepseek::TurnAccumulator::default();
     let mut printed = 0usize;
     let mut reasoning_printed = 0usize;
+    let mut first_delta: Option<Instant> = None;
     let start = Instant::now();
     while let Some(ev) = sse.next_event()? {
         if acc.done {
@@ -881,12 +939,14 @@ fn exchange<S: std::io::Read + std::io::Write>(
                 .map_err(|_| Error::Protocol("reasoning is not UTF-8".into()))?;
             on_delta(Delta::Reasoning(text));
             reasoning_printed = acc.reasoning.len();
+            first_delta.get_or_insert_with(Instant::now);
         }
         if acc.content.len() > printed {
             let text = std::str::from_utf8(&acc.content[printed..])
                 .map_err(|_| Error::Protocol("content is not UTF-8".into()))?;
             on_delta(Delta::Content(text));
             printed = acc.content.len();
+            first_delta.get_or_insert_with(Instant::now);
         }
         if start.elapsed() > TURN_DEADLINE {
             return Err(Error::Io(std::io::Error::new(
@@ -896,7 +956,13 @@ fn exchange<S: std::io::Read + std::io::Write>(
         }
     }
     let (wire, calls, usage) = acc.finish()?;
-    Ok(Sent::Done(wire, calls, usage))
+    // Generation speed: completion tokens over the time they took to stream,
+    // excluding connection setup and time-to-first-token.
+    let speed = first_delta.and_then(|t| {
+        let secs = t.elapsed().as_secs_f64();
+        (secs > 0.0 && usage.completion_tokens > 0).then(|| usage.completion_tokens as f64 / secs)
+    });
+    Ok(Sent::Done(wire, calls, usage, speed))
 }
 
 #[cfg(feature = "tls")]
@@ -959,6 +1025,10 @@ fn cli_sink() -> impl FnMut(AgentEvent<'_>) {
         AgentEvent::Usage(u) => eprintln!(
             "[usage] prompt={} completion={} reasoning={} cache_hit={} cache_miss={}",
             u.prompt_tokens, u.completion_tokens, u.reasoning_tokens, u.cache_hit, u.cache_miss
+        ),
+        AgentEvent::Metrics(m) => eprintln!(
+            "[session] ctx={} speed={:.1}t/s in={} out={} cost=${:.4}",
+            m.context_tokens, m.speed_tps, m.in_tokens, m.out_tokens, m.cost_usd
         ),
         AgentEvent::TurnDone => println!(),
     }
@@ -1310,7 +1380,7 @@ mod tests {
             )
             .unwrap()
             {
-                Sent::Done(wire, calls, _) => (wire, calls),
+                Sent::Done(wire, calls, _, _) => (wire, calls),
                 Sent::Retry { msg, .. } => panic!("unexpected retry: {msg}"),
             }
         }

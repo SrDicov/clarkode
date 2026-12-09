@@ -214,6 +214,17 @@ fn truncate(s: &str, width: usize) -> String {
     s.chars().take(width).collect()
 }
 
+/// Compact token count for tight status lines: 923, 1.6k, 12.3k, 1.2M.
+fn fmt_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1e6)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1e3)
+    } else {
+        n.to_string()
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     None,
@@ -233,8 +244,8 @@ pub struct Tui {
     scroll: usize,
     status: String,
     last_usage: Option<crate::core::Usage>,
+    metrics: crate::core::Metrics,
     plan: bool,
-    context: (u64, u64),
     rss_kb: u64,
     draw_error: Option<io::Error>,
 }
@@ -253,8 +264,8 @@ impl Tui {
             scroll: 0,
             status: "listo".into(),
             last_usage: None,
+            metrics: crate::core::Metrics::default(),
             plan: false,
-            context: (0, 0),
             rss_kb: 0,
             draw_error: None,
         }
@@ -297,9 +308,8 @@ impl Tui {
         self.plan = plan;
     }
 
-    /// Refresh the truthful footer: session bytes/limit and current RSS.
-    fn set_context(&mut self, used: u64, limit: u64) {
-        self.context = (used, limit);
+    /// Refresh the resident-set number shown in the footer.
+    fn refresh_rss(&mut self) {
         self.rss_kb = rss_kb();
     }
 
@@ -345,6 +355,7 @@ impl Tui {
                     u.completion_tokens
                 );
             }
+            AgentEvent::Metrics(m) => self.metrics = m,
             AgentEvent::TurnDone => {
                 self.commit_stream();
                 self.status = "listo".into();
@@ -518,24 +529,28 @@ impl Tui {
     }
 
     fn footer(&self, cols: usize) -> String {
-        let (hit, total) = self
-            .last_usage
-            .map(|u| (u.cache_hit as u64, (u.cache_hit + u.cache_miss) as u64))
-            .unwrap_or((0, 0));
-        let pct = hit
+        let m = self.metrics;
+        let total = m.cache_hit + m.cache_miss;
+        let pct = m
+            .cache_hit
             .checked_mul(100)
             .and_then(|n| n.checked_div(total))
             .unwrap_or(0);
         let right = format!(
-            "ctx {:.1}/{:.0}M · cache {}% · {:.1}MiB",
-            self.context.0 as f64 / 1_048_576.0,
-            self.context.1 as f64 / 1_048_576.0,
+            "ctx {} · {:.0}t/s · in {} out {} · ${:.4} · cache {}% · {:.1}MiB",
+            fmt_tokens(m.context_tokens as u64),
+            m.speed_tps,
+            fmt_tokens(m.in_tokens),
+            fmt_tokens(m.out_tokens),
+            m.cost_usd,
             pct,
             self.rss_kb as f64 / 1024.0
         );
         let left = format!(" {}{}", if self.plan { "PLAN · " } else { "" }, self.status);
+        // The metrics are the point of the footer: cut the status, not them.
+        let left = truncate(&left, cols.saturating_sub(right.chars().count()));
         let pad = cols.saturating_sub(left.chars().count() + right.chars().count());
-        format!("{left}{}{right}", " ".repeat(pad))
+        truncate(&format!("{left}{}{right}", " ".repeat(pad)), cols)
     }
 
     #[cfg(test)]
@@ -573,6 +588,7 @@ impl Tui {
     }
 
     fn draw(&mut self, term: &mut Terminal) -> io::Result<()> {
+        self.refresh_rss();
         let (rows, cols) = term.size();
         let (rows, cols) = (rows as usize, cols as usize);
         let frame = self.frame_styled(rows, cols);
@@ -940,8 +956,6 @@ pub fn run(agent: &mut Agent) -> Result<()> {
 
     loop {
         tui.set_plan(agent.plan_mode());
-        let (used, limit) = agent.session_stats();
-        tui.set_context(used, limit);
         tui.draw(&mut term)?;
         let key = match term.read_key() {
             Ok(k) => k,
@@ -1331,20 +1345,29 @@ mod tests {
     }
 
     #[test]
-    fn footer_shows_context_cache_and_rss() {
+    fn footer_shows_context_speed_tokens_cost_and_cache() {
         let mut t = Tui::new("h".into());
-        t.set_context(2 << 20, 16 << 20);
-        t.on_event(AgentEvent::Usage(crate::core::Usage {
-            prompt_tokens: 100,
-            completion_tokens: 10,
-            reasoning_tokens: 0,
-            cache_hit: 75,
-            cache_miss: 25,
+        t.on_event(AgentEvent::Metrics(crate::core::Metrics {
+            context_tokens: 1603,
+            speed_tps: 42.4,
+            in_tokens: 12_300,
+            out_tokens: 2_100,
+            cache_hit: 1408,
+            cache_miss: 195,
+            cost_usd: 0.0012,
         }));
         let footer = &t.frame(10, 120)[9];
-        assert!(footer.contains("ctx 2.0/16M"), "{footer}");
-        assert!(footer.contains("cache 75%"), "{footer}");
+        assert!(footer.contains("ctx 1.6k"), "{footer}");
+        assert!(footer.contains("42t/s"), "{footer}");
+        assert!(footer.contains("in 12.3k out 2.1k"), "{footer}");
+        assert!(footer.contains("$0.0012"), "{footer}");
+        assert!(footer.contains("cache 87%"), "{footer}");
         assert!(footer.contains("MiB"), "{footer}");
+        // Narrow terminals keep the metrics and cut the status instead.
+        let narrow = &t.frame(10, 60)[9];
+        assert!(narrow.contains("$0.0012"), "{narrow}");
+        assert_eq!(fmt_tokens(923), "923");
+        assert_eq!(fmt_tokens(1_234_567), "1.2M");
     }
 
     #[test]

@@ -65,6 +65,70 @@ impl Effort {
 }
 
 // ---------------------------------------------------------------------------
+// Pricing: USD per 1M tokens, from api-docs.deepseek.com/quick_start/pricing
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Price {
+    pub hit: f64,
+    pub miss: f64,
+    pub out: f64,
+}
+
+const FLASH_OFFPEAK: Price = Price {
+    hit: 0.003,
+    miss: 0.15,
+    out: 0.6,
+};
+const FLASH_PEAK: Price = Price {
+    hit: 0.006,
+    miss: 0.3,
+    out: 1.2,
+};
+const PRO_OFFPEAK: Price = Price {
+    hit: 0.022,
+    miss: 0.66,
+    out: 1.98,
+};
+const PRO_PEAK: Price = Price {
+    hit: 0.044,
+    miss: 1.32,
+    out: 3.96,
+};
+
+pub fn price_per_million(model: &str, peak: bool) -> Option<Price> {
+    match (model, peak) {
+        (MODEL_FLASH, false) => Some(FLASH_OFFPEAK),
+        (MODEL_FLASH, true) => Some(FLASH_PEAK),
+        (MODEL_PRO, false) => Some(PRO_OFFPEAK),
+        (MODEL_PRO, true) => Some(PRO_PEAK),
+        _ => None,
+    }
+}
+
+/// Peak: 01:00-04:00 and 06:00-10:00 UTC, Monday to Friday.
+/// ponytail: Chinese public holidays are not modelled, so a holiday hour is
+/// billed as peak (an overestimate, never an undercount).
+pub fn is_peak_utc(secs_since_epoch: u64) -> bool {
+    let days = secs_since_epoch / 86_400;
+    let hour = (secs_since_epoch % 86_400) / 3_600;
+    let weekday = (days + 4) % 7; // 0 = Sunday; 1970-01-01 was a Thursday
+    (1..=5).contains(&weekday) && matches!(hour, 1..=3 | 6..=9)
+}
+
+/// Cost of one request in USD. Without cache fields the whole input is a miss.
+pub fn cost_usd(model: &str, peak: bool, u: &Usage) -> f64 {
+    let Some(p) = price_per_million(model, peak) else {
+        return 0.0;
+    };
+    let miss = if u.cache_hit + u.cache_miss > 0 {
+        u.cache_miss
+    } else {
+        u.prompt_tokens
+    };
+    (u.cache_hit as f64 * p.hit + miss as f64 * p.miss + u.completion_tokens as f64 * p.out) / 1e6
+}
+
+// ---------------------------------------------------------------------------
 // SSE
 
 pub struct SseReader<R> {
@@ -752,6 +816,52 @@ mod tests {
             "UA carries the real version: {text}"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pricing_per_model_and_period() {
+        // 2026-12-09T00:00:00Z is a Wednesday (verified fixture).
+        let wed = 1_796_774_400u64;
+        assert!(is_peak_utc(wed + 2 * 3_600), "02:00 UTC weekday is peak");
+        assert!(is_peak_utc(wed + 9 * 3_600 + 3_599), "09:59 UTC is peak");
+        assert!(!is_peak_utc(wed + 10 * 3_600), "10:00 UTC ends the peak");
+        assert!(!is_peak_utc(wed + 30 * 60), "00:30 is off-peak");
+        assert!(!is_peak_utc(wed + 5 * 3_600), "05:00 gap is off-peak");
+        let sat = wed + 3 * 86_400;
+        assert!(!is_peak_utc(sat + 2 * 3_600), "weekend is always off-peak");
+
+        let flash_peak = price_per_million(MODEL_FLASH, true).unwrap();
+        let flash_off = price_per_million(MODEL_FLASH, false).unwrap();
+        let pro_peak = price_per_million(MODEL_PRO, true).unwrap();
+        assert_eq!(flash_off.miss * 2.0, flash_peak.miss, "off-peak is half");
+        assert!(pro_peak.miss > flash_peak.miss, "pro costs more");
+        assert_eq!(price_per_million("nope", true), None);
+    }
+
+    #[test]
+    fn cost_splits_cache_hit_miss_and_output() {
+        let u = |hit, miss, out| Usage {
+            prompt_tokens: hit + miss,
+            completion_tokens: out,
+            reasoning_tokens: 0,
+            cache_hit: hit,
+            cache_miss: miss,
+        };
+        let p = price_per_million(MODEL_FLASH, true).unwrap();
+        let c = cost_usd(MODEL_FLASH, true, &u(1_000_000, 0, 0));
+        assert!((c - p.hit).abs() < 1e-9, "hit price: {c}");
+        let c = cost_usd(MODEL_FLASH, true, &u(0, 1_000_000, 0));
+        assert!((c - p.miss).abs() < 1e-9, "miss price: {c}");
+        let c = cost_usd(MODEL_FLASH, true, &u(0, 0, 1_000_000));
+        assert!((c - p.out).abs() < 1e-9, "output price: {c}");
+        // No cache fields: the whole prompt is billed as a miss.
+        let plain = Usage {
+            prompt_tokens: 1_000_000,
+            ..Usage::default()
+        };
+        let c = cost_usd(MODEL_FLASH, true, &plain);
+        assert!((c - p.miss).abs() < 1e-9, "uncached prompt: {c}");
+        assert_eq!(cost_usd("nope", true, &plain), 0.0);
     }
 
     #[test]

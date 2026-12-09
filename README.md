@@ -96,6 +96,14 @@ Cada módulo tiene un contrato; se extiende implementándolo, no añadiendo capa
 - Las imágenes se reenvían en base64 en cada request; `events.jsonl` guarda solo ruta y tamaño.
 - `reasoning_content` se conserva en el sub-turno de tools y se suelta al
   siguiente turno de usuario: ahorra RAM, pero puede costar cache hit.
+- El precio estimado usa la tabla oficial de `deepseek.rs` (USD por 1M tokens,
+  cache hit/miss/output, por modelo) con tarifa peak/off-peak según la hora UTC
+  (01-04 y 06-10, lunes a viernes). Los festivos chinos no se modelan: en esos
+  días se estima precio peak, es decir, se sobreestima.
+- La velocidad (t/s) se mide desde el primer delta hasta el final del stream;
+  las peticiones que solo emiten tool calls (sin texto) no reportan velocidad.
+- Uso y coste acumulados se persisten como líneas `usage` en `events.jsonl`,
+  así que sobreviven a reinicios y a `/session`.
 
 ## Fuera de v1.0.0 (cortes declarados)
 
