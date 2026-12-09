@@ -15,11 +15,14 @@ static SIGNAL_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 static SIGNAL_READ_FD: AtomicI32 = AtomicI32::new(-1);
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 
+// Async-signal-safe: atomic load + write(2) only.
 extern "C" fn on_sigint(_sig: libc::c_int) {
     let fd = SIGNAL_WRITE_FD.load(Ordering::Relaxed);
     if fd >= 0 {
         let b = b"x";
         // write(2) is async-signal-safe.
+        // SAFETY: async-signal-safe write(2) of one static byte to a pipe fd;
+        // no allocation, no locks, no Rust runtime.
         unsafe { libc::write(fd, b.as_ptr() as *const libc::c_void, 1) };
     }
 }
@@ -27,11 +30,14 @@ extern "C" fn on_sigint(_sig: libc::c_int) {
 /// Install the SIGINT self-pipe. Process-wide; the fds live until exit.
 pub fn install() -> io::Result<()> {
     let mut fds = [0i32; 2];
+    // SAFETY: `fds` is a valid two-element array that pipe2 fills on success.
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
         return Err(io::Error::last_os_error());
     }
     SIGNAL_READ_FD.store(fds[0], Ordering::SeqCst);
     SIGNAL_WRITE_FD.store(fds[1], Ordering::SeqCst);
+    // SAFETY: zeroed sigaction is initialized before use; sigemptyset receives
+    // a valid mask pointer; the handler has the right C signature.
     unsafe {
         // No SA_RESTART: a blocking read must return EINTR so the UI can react.
         let mut sa: libc::sigaction = std::mem::zeroed();
@@ -62,6 +68,7 @@ pub fn cancelled() -> bool {
 
 fn drain_cancel(pipe: RawFd) -> bool {
     let mut b = [0u8; 32];
+    // SAFETY: `b` is a valid writable buffer and `pipe` is a live, nonblocking fd.
     let n = unsafe { libc::read(pipe, b.as_mut_ptr() as *mut libc::c_void, b.len()) };
     n > 0
 }
@@ -85,6 +92,7 @@ pub fn wait_fd(fd: RawFd, events: i16, timeout: Duration) -> io::Result<()> {
     let nfds = if cancel_fd >= 0 { 2 } else { 1 };
     loop {
         let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+        // SAFETY: fds is a valid array of nfds pollfd entries for the call.
         let n = unsafe { libc::poll(fds.as_mut_ptr(), nfds, ms) };
         if n < 0 {
             let e = io::Error::last_os_error();

@@ -92,8 +92,10 @@ fn run_bash(session: &mut Session, args: &[u8]) -> Result<ToolRun> {
             killed = true;
             // ponytail: SIGTERM then SIGKILL after 200 ms; upgrade if a child
             // needs graceful cleanup beyond that.
+            // SAFETY: kill(2) on the child's process group; the pid is alive here.
             unsafe { libc::kill(-(child.id() as i32), libc::SIGTERM) };
             std::thread::sleep(Duration::from_millis(200));
+            // SAFETY: same process group, still owned by the child handle.
             unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
             break child.try_wait()?;
         }
@@ -314,6 +316,21 @@ mod tests {
         let r = dispatch(&mut s, "bash", b"{not json");
         assert!(!r.ok);
         assert!(r.text.starts_with("error: invalid bash arguments"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn large_multibyte_output_is_stored_without_byte_cuts() {
+        let dir = tmpdir("utf8tool");
+        let mut s = Session::open(&dir).unwrap();
+        let args = r#"{"command":"yes 'ñá😀' | head -c 40000"}"#;
+        let r = dispatch(&mut s, "bash", args.as_bytes());
+        assert!(r.ok, "{}", r.text);
+        assert!(
+            r.text.contains("[stored results/"),
+            "{}",
+            &r.text[..200.min(r.text.len())]
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

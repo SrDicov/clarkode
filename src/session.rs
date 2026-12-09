@@ -153,6 +153,8 @@ fn lock_session(dir: &Path) -> Result<File> {
         .write(true)
         .truncate(false)
         .open(&path)?;
+    // SAFETY: `lock` is an open file descriptor owned by this function; flock
+    // only needs a valid fd and cannot cause memory unsafety.
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(Error::Session(format!(
             "{} is locked by another process",
@@ -267,6 +269,7 @@ impl Session {
     }
 
     /// Persistently drop messages older than `keep_seq` (turn-boundary compaction).
+    /// The log is rewritten atomically so disk shrinks too, not just RAM.
     pub fn compact(&mut self, keep_seq: u32) -> Result<usize> {
         let before = self.messages.len();
         self.messages.retain(|m| m.seq >= keep_seq);
@@ -279,10 +282,30 @@ impl Session {
             .iter()
             .map(|m| (m.wire.len() + m.reasoning.as_ref().map(|r| r.len()).unwrap_or(0)) as u64)
             .sum();
-        let line = format!("{{\"seq\":0,\"kind\":\"compact\",\"keep_seq\":{keep_seq}}}\n");
-        self.log.write_all(line.as_bytes())?;
-        self.log.sync_data()?;
+        self.rewrite_log()?;
         Ok(dropped)
+    }
+
+    /// Write only the live messages to a temp file, then rename over events.jsonl.
+    /// The `.lock` file is untouched, so the session stays exclusively ours.
+    fn rewrite_log(&mut self) -> Result<()> {
+        let path = self.dir.join("events.jsonl");
+        let tmp = self.dir.join("events.jsonl.tmp");
+        {
+            let mut f = File::create(&tmp)?;
+            for m in &self.messages {
+                let line = self.log_line(m);
+                f.write_all(&line)?;
+                f.write_all(b"\n")?;
+            }
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &path)?;
+        self.log = open_log(&path)?;
+        if let Ok(dir) = File::open(&self.dir) {
+            dir.sync_all().ok();
+        }
+        Ok(())
     }
 
     /// Persistently drop the last user turn (user + assistant + tool results).
@@ -698,6 +721,30 @@ mod tests {
     }
 
     #[test]
+    fn compact_rewrites_the_log_atomically() {
+        let dir = tmpdir("compactdisk");
+        let mut s = Session::open(&dir).unwrap();
+        for i in 0..20 {
+            s.append(msg(
+                Role::User,
+                format!("mensaje-{i:03}-xxxxxxxxxxxxxxxxxxxxxxxx").as_bytes(),
+            ))
+            .unwrap();
+        }
+        let before = std::fs::metadata(dir.join("events.jsonl")).unwrap().len();
+        let keep = s.messages[15].seq;
+        assert_eq!(s.compact(keep).unwrap(), 15);
+        let after = std::fs::metadata(dir.join("events.jsonl")).unwrap().len();
+        assert!(after < before, "disk must shrink: {after} < {before}");
+        assert!(!dir.join("events.jsonl.tmp").exists());
+        assert!(Session::open(&dir).is_err(), "lock survives the rewrite");
+        drop(s);
+        let s = Session::open(&dir).unwrap();
+        assert_eq!(s.messages.len(), 5);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn result_store_fifo() {
         let dir = tmpdir("fifo");
         let mut s = Session::open_with_budget(&dir, 10).unwrap();
@@ -708,6 +755,18 @@ mod tests {
         assert!(s.load_result(a).is_err(), "oldest evicted");
         assert!(s.load_result(b).is_ok());
         assert!(s.load_result(c).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn preview_handles_multibyte_at_cut_boundaries() {
+        let dir = tmpdir("utf8preview");
+        let mut s = Session::open(&dir).unwrap();
+        let data: Vec<u8> = "ñ".repeat(10_000).into_bytes(); // 20 000 bytes
+        let id = s.store_bytes(&data).unwrap();
+        let p = s.preview(id, 1001, 1001).unwrap();
+        assert!(p.contains("..."));
+        assert!(p.starts_with('ñ') || p.starts_with('\u{fffd}'));
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -40,9 +40,17 @@ Inspect before editing; prefer small verifiable steps; verify with bash after ch
 Never invent file contents. If a tool fails, read the error and adapt. \
 Answer in the user's language, concise.";
 
+/// One model delta: reasoning and content stay separate.
+#[cfg(feature = "tls")]
+pub enum Delta<'a> {
+    Reasoning(&'a str),
+    Content(&'a str),
+}
+
 /// Frontend events produced by one user turn.
 #[cfg(feature = "tls")]
 pub enum AgentEvent<'a> {
+    Reasoning(&'a str),
     Content(&'a str),
     Status(&'a str),
     ToolStart(&'a str),
@@ -164,6 +172,18 @@ struct AskArgs {
     model: String,
     session: Option<String>,
     system_file: Option<PathBuf>,
+}
+
+/// Pure rule shared by the agent and the TUI dispatcher tests.
+#[cfg(feature = "tls")]
+fn check_model_switch(model: &str, has_images: bool) -> Result<()> {
+    deepseek::validate_model(model)?;
+    if !deepseek::supports_vision(model) && has_images {
+        return Err(Error::Config(format!(
+            "{model} does not support images already in this session"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "tls")]
@@ -404,14 +424,10 @@ impl Agent {
     }
 
     fn set_model(&mut self, model: &str) -> Result<()> {
-        deepseek::validate_model(model)?;
-        if !deepseek::supports_vision(model)
-            && self.session.messages.iter().any(|m| m.image.is_some())
-        {
-            return Err(Error::Config(format!(
-                "{model} does not support images already in this session"
-            )));
-        }
+        check_model_switch(
+            model,
+            self.session.messages.iter().any(|m| m.image.is_some()),
+        )?;
         self.model = model.to_string();
         Ok(())
     }
@@ -579,7 +595,12 @@ impl Agent {
             &self.model,
             self.effort,
             content_length,
-            &mut |text| sink(AgentEvent::Content(text)),
+            &mut |delta| {
+                sink(match delta {
+                    Delta::Reasoning(text) => AgentEvent::Reasoning(text),
+                    Delta::Content(text) => AgentEvent::Content(text),
+                })
+            },
         )
     }
 }
@@ -595,7 +616,7 @@ fn exchange<S: std::io::Read + std::io::Write>(
     model: &str,
     effort: Effort,
     content_length: u64,
-    on_content: &mut dyn FnMut(&str),
+    on_delta: &mut dyn FnMut(Delta<'_>),
 ) -> Result<Sent> {
     let mut stream = std::io::BufWriter::with_capacity(8192, stream);
     if let Err(e) =
@@ -663,16 +684,23 @@ fn exchange<S: std::io::Read + std::io::Write>(
     let mut sse = deepseek::SseReader::new(&mut body);
     let mut acc = deepseek::TurnAccumulator::default();
     let mut printed = 0usize;
+    let mut reasoning_printed = 0usize;
     let start = Instant::now();
     while let Some(ev) = sse.next_event()? {
         if acc.done {
             break;
         }
         acc.on_event(ev.data)?;
+        if acc.reasoning.len() > reasoning_printed {
+            let text = std::str::from_utf8(&acc.reasoning[reasoning_printed..])
+                .map_err(|_| Error::Protocol("reasoning is not UTF-8".into()))?;
+            on_delta(Delta::Reasoning(text));
+            reasoning_printed = acc.reasoning.len();
+        }
         if acc.content.len() > printed {
             let text = std::str::from_utf8(&acc.content[printed..])
                 .map_err(|_| Error::Protocol("content is not UTF-8".into()))?;
-            on_content(text);
+            on_delta(Delta::Content(text));
             printed = acc.content.len();
         }
         if start.elapsed() > TURN_DEADLINE {
@@ -735,6 +763,7 @@ fn doctor_cmd() -> Result<()> {
 #[cfg(feature = "tls")]
 fn cli_sink() -> impl FnMut(AgentEvent<'_>) {
     |ev| match ev {
+        AgentEvent::Reasoning(_) => {}
         AgentEvent::Content(s) => {
             print!("{s}");
             let _ = std::io::stdout().flush();
@@ -884,6 +913,15 @@ mod tests {
 
     #[cfg(feature = "tls")]
     #[test]
+    fn model_switch_respects_vision() {
+        assert!(check_model_switch(MODEL_FLASH, true).is_ok());
+        assert!(check_model_switch(MODEL_PRO, false).is_ok());
+        assert!(check_model_switch(MODEL_PRO, true).is_err());
+        assert!(check_model_switch("deepseek-chat", false).is_err());
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
     fn base_url_parsing() {
         let b = parse_base_url("https://api.deepseek.com").unwrap();
         assert_eq!(b.host, "api.deepseek.com");
@@ -1014,7 +1052,7 @@ mod tests {
                 MODEL_FLASH,
                 Effort::High,
                 len,
-                &mut |_s: &str| {},
+                &mut |_d: Delta<'_>| {},
             )
             .unwrap()
             {

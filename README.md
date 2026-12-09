@@ -1,13 +1,22 @@
 # Clarkode
 
-Harness de agentes mínimo para DeepSeek V4. Un hilo, una forma de wire, sin runtime async.
+Harness de agentes mínimo para DeepSeek V4, escrito en Rust. Un hilo, una forma
+de wire, sin runtime async, sin dependencias fuera de TLS.
 
-## Build y uso
+## Build
 
 ```sh
-cargo build --release                       # con red (feature tls, por defecto)
-cargo build --release --no-default-features # local-only: tools por stdin/stdout
+cargo build --release                        # con red (feature tls, por defecto)
+cargo build --release --no-default-features   # local-only: tools por stdin/stdout
+cargo build --release --target x86_64-unknown-linux-musl   # binario estático
+```
 
+Perfil release: `opt-level="s"`, `lto="fat"`, `codegen-units=1`,
+`panic="abort"`, `strip="symbols"`.
+
+## Uso
+
+```sh
 export DEEPSEEK_API_KEY=...
 clarkode ask "explica este repositorio"      # un turno con tools
 clarkode tui                                # TUI de pantalla completa (una hebra, ANSI)
@@ -18,18 +27,32 @@ clarkode ask --model pro --effort high --image foto.png "mira esto"
 clarkode tui --session trabajo --system-file persona.md
 ```
 
-`DEEPSEEK_BASE_URL` (default `https://api.deepseek.com`), `DEEPSEEK_MODEL`,
-`CLARKODE_SESSION` (default `.clarkode`) son las variables de entorno.
-`--session <nombre>` usa `.clarkode/sessions/<nombre>/`; `CLARKODE_SESSION` tiene precedencia.
+Variables de entorno:
 
-El system prompt es el de Clarkode más `AGENTS.md` del directorio actual si existe.
-`--system-file <ruta>` reemplaza esa lectura: nunca se cargan ambos.
+| Variable | Efecto |
+|---|---|
+| `DEEPSEEK_API_KEY` | Obligatoria para red. |
+| `DEEPSEEK_BASE_URL` | Default `https://api.deepseek.com`. Solo `https://`. |
+| `DEEPSEEK_MODEL` | Default `deepseek-flash`. |
+| `CLARKODE_SESSION` | Directorio de sesión; precedencia sobre `--session`. |
+
+`--session <nombre>` usa `.clarkode/sessions/<nombre>/` (nombre `[A-Za-z0-9._-]`).
+Una sesión admite un solo escritor (`flock` sobre `.lock`).
+
+El system prompt es el de Clarkode más `AGENTS.md` del directorio actual si
+existe. `--system-file <ruta>` reemplaza esa lectura: nunca se cargan ambos.
 
 ## Comandos de la TUI
 
 `/help`, `/model <flash|pro>`, `/effort <none|low|high|max>`, `/status`,
-`/undo`, `/compact`, `/clear`, `/exit`. Teclas: Enter envía, Ctrl-C cancela el
-turno, PgUp/PgDn scroll, ↑/↓ historial, Ctrl-U/W borra, Ctrl-D sale.
+`/undo`, `/compact`, `/clear`, `/exit`.
+
+Teclas: Enter envía, Ctrl-C cancela el turno, PgUp/PgDn scroll, ↑/↓ historial,
+Ctrl-U/W borra, Ctrl-D sale. Ctrl-Z está deshabilitado dentro de la TUI.
+
+`/compact` reescribe `events.jsonl` atómicamente con los mensajes vivos.
+`/undo` revierte el último turno y lo marca en el log.
+`/clear` archiva el log (se conservan los 10 últimos) y abre sesión nueva.
 
 ## Arquitectura
 
@@ -41,8 +64,21 @@ turno, PgUp/PgDn scroll, ↑/↓ historial, Ctrl-U/W borra, Ctrl-D sale.
 - `src/tui.rs` - TUI mínima sobre libc + ANSI (sin ratatui/crossterm): pantalla
   alternativa, modo raw, viewport con scroll, editor de línea e historial.
 
-## Límites
+## Límites conocidos
 
 - 1 MiB por línea/evento SSE, 4 MiB por buffer de turno, 16 MiB de historia en RAM.
-- Resultados de tool de hasta 16 KiB inline; el resto a `results/<id>.txt` con preview cabeza+cola.
+- Resultados de tool de hasta 16 KiB inline; el resto a `results/<id>.txt` con
+  preview cabeza+cola y presupuesto FIFO de 64 MiB.
 - La forma de wire es solo OpenAI-compatible chat completions.
+- Sin scroll durante streaming: el bucle corre en un hilo.
+- Ancho de glifos por número de `char`: CJK/emoji anchos descuadran la alineación.
+- Las imágenes se reenvían en base64 en cada request; `events.jsonl` guarda solo ruta y tamaño.
+- `reasoning_content` se conserva en el sub-turno de tools y se suelta al
+  siguiente turno de usuario: ahorra RAM, pero puede costar cache hit.
+
+## Métricas medidas (x86_64-unknown-linux-musl, release)
+
+- Binario estático stripped: **~1,6 MiB** (objetivo <2 MiB, límite 5 MiB).
+- Cold start `--version`: **1 ms**.
+- VmHWM: **~1 MB** en TUI/local idle; **1,5-2 MB** en turnos con TLS,
+  streaming y tool calling.

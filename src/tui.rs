@@ -8,6 +8,7 @@ use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 use crate::core::{Error, Result};
+use crate::deepseek::Effort;
 use crate::transport;
 use crate::{Agent, AgentEvent};
 
@@ -21,21 +22,33 @@ const SCROLL_STEP: usize = 5;
 static ORIG_TERMIOS: std::sync::Mutex<Option<libc::termios>> = std::sync::Mutex::new(None);
 static RESIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Restore the tty from Drop or from the panic hook. It never touches stdio
+/// locks: a panic can happen while stdout is locked, and the hook must not
+/// deadlock. `try_lock` prefers no restore over a deadlock.
 fn restore_terminal() {
-    if let Ok(mut g) = ORIG_TERMIOS.lock()
+    if let Ok(mut g) = ORIG_TERMIOS.try_lock()
         && let Some(orig) = g.take()
     {
+        // SAFETY: `orig` came from tcgetattr(0) and fd 0 is the terminal.
         unsafe { libc::tcsetattr(0, libc::TCSANOW, &orig) };
     }
-    let mut out = io::stdout();
-    let _ = out.write_all(b"\x1b[?1049l\x1b[?25h\r\n");
-    let _ = out.flush();
+    let escape = b"\x1b[?1049l\x1b[?25h\r\n";
+    // SAFETY: async-signal-safe write(2) of a static buffer; no allocation and
+    // no Rust stdio lock, so it is safe inside a panic hook.
+    unsafe {
+        libc::write(
+            libc::STDOUT_FILENO,
+            escape.as_ptr() as *const libc::c_void,
+            escape.len(),
+        );
+    }
 }
 
 fn take_resized() -> bool {
     RESIZED.swap(false, std::sync::atomic::Ordering::SeqCst)
 }
 
+// Async-signal-safe: a lock-free atomic store only.
 extern "C" fn on_sigwinch(_sig: libc::c_int) {
     RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
@@ -228,13 +241,19 @@ impl Tui {
 
     pub fn on_event(&mut self, ev: AgentEvent<'_>) {
         match ev {
-            AgentEvent::Content(s) => self.push_stream(s),
+            AgentEvent::Reasoning(_) => self.status = "thinking...".into(),
+            AgentEvent::Content(s) => {
+                self.status = "generating...".into();
+                self.push_stream(s);
+            }
             AgentEvent::Status(s) => self.status = s.to_string(),
             AgentEvent::ToolStart(name) => {
                 self.commit_stream();
+                self.status = format!("tool: {name}...");
                 self.push_line(format!("⚙ {name}"));
             }
             AgentEvent::ToolDone { ok, preview } => {
+                self.status = "thinking...".into();
                 self.push_line(format!("  {} {preview}", if ok { "✓" } else { "✗" }));
             }
             AgentEvent::Usage(u) => {
@@ -479,7 +498,10 @@ struct Terminal {
 
 impl Terminal {
     fn enter() -> io::Result<Terminal> {
+        // SAFETY: termios is a plain C struct; zeroed is a valid initial state
+        // that tcgetattr overwrites on success.
         let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: fd 0 is the terminal and `t` is a valid out pointer.
         if unsafe { libc::tcgetattr(0, &mut t) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -487,6 +509,8 @@ impl Terminal {
         if let Ok(mut g) = ORIG_TERMIOS.lock() {
             *g = Some(orig);
         }
+        // SAFETY: `t` came from tcgetattr; we only flip documented flag bits and
+        // install a handler with the correct C signature.
         unsafe {
             // Keep ISIG on: Ctrl-C must stay a real SIGINT so it cancels the
             // running request through the transport self-pipe.
@@ -513,7 +537,9 @@ impl Terminal {
     }
 
     fn update_size(&mut self) {
+        // SAFETY: winsize is a plain C struct and ioctl fills it on success.
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        // SAFETY: fd 1 is stdout's terminal; TIOCGWINSZ expects a winsize pointer.
         if unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) } == 0
             && ws.ws_row > 0
             && ws.ws_col > 0
@@ -537,6 +563,7 @@ impl Terminal {
     fn read_byte(&mut self) -> io::Result<In> {
         loop {
             let mut b = [0u8; 1];
+            // SAFETY: `b` is a valid one-byte buffer and fd 0 is stdin.
             let n = unsafe { libc::read(0, b.as_mut_ptr() as *mut libc::c_void, 1) };
             if n == 1 {
                 return Ok(In::Byte(b[0]));
@@ -591,49 +618,119 @@ impl Drop for Terminal {
     }
 }
 
-fn run_command(cmd: &str, agent: &mut Agent, tui: &mut Tui) -> bool {
-    let mut parts = cmd.split_whitespace();
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    Help,
+    Model(Option<String>),
+    Effort(Option<String>),
+    Status,
+    Undo,
+    Compact,
+    Clear,
+    Exit,
+}
+
+/// Pure parser: no I/O, no agent. Input is the text after the leading '/'.
+pub fn parse_command(input: &str) -> Result<Command> {
+    let mut parts = input.split_whitespace();
     let name = parts.next().unwrap_or("");
-    let arg = parts.next();
-    let outcome = match name {
-        "help" => Ok(HELP.to_string()),
-        "model" => match arg {
-            Some(m) => crate::parse_model(m).and_then(|m| {
-                agent.set_model(&m)?;
-                Ok(format!("model: {m} (la caché del servidor es por modelo)"))
-            }),
-            None => Ok(format!("model: {}", agent.model())),
+    let arg = parts.next().map(str::to_string);
+    Ok(match name {
+        "help" => Command::Help,
+        "model" => Command::Model(arg),
+        "effort" => Command::Effort(arg),
+        "status" => Command::Status,
+        "undo" => Command::Undo,
+        "compact" => Command::Compact,
+        "clear" => Command::Clear,
+        "exit" | "quit" => Command::Exit,
+        other => {
+            return Err(Error::Config(format!(
+                "comando desconocido /{other}; prueba /help"
+            )));
+        }
+    })
+}
+
+/// The smallest surface the dispatcher needs from the agent.
+pub trait CommandHost {
+    fn model(&self) -> &str;
+    fn set_model(&mut self, model: &str) -> Result<()>;
+    fn effort(&self) -> Effort;
+    fn set_effort(&mut self, effort: Effort);
+    fn status(&self) -> String;
+    fn clear(&mut self) -> Result<String>;
+    fn compact(&mut self) -> Result<usize>;
+    fn undo(&mut self) -> Result<usize>;
+}
+
+impl CommandHost for Agent {
+    fn model(&self) -> &str {
+        Agent::model(self)
+    }
+    fn set_model(&mut self, model: &str) -> Result<()> {
+        Agent::set_model(self, model)
+    }
+    fn effort(&self) -> Effort {
+        Agent::effort(self)
+    }
+    fn set_effort(&mut self, effort: Effort) {
+        Agent::set_effort(self, effort);
+    }
+    fn status(&self) -> String {
+        Agent::status(self)
+    }
+    fn clear(&mut self) -> Result<String> {
+        Agent::clear(self)
+    }
+    fn compact(&mut self) -> Result<usize> {
+        Agent::compact(self)
+    }
+    fn undo(&mut self) -> Result<usize> {
+        Agent::undo(self)
+    }
+}
+
+/// Execute a parsed command. Returns true when the UI should exit.
+pub fn execute_command(
+    cmd: Command,
+    host: &mut dyn CommandHost,
+    say: &mut dyn FnMut(&str),
+) -> bool {
+    let outcome = match cmd {
+        Command::Help => Ok(HELP.to_string()),
+        Command::Model(None) => Ok(format!("model: {}", host.model())),
+        Command::Model(Some(m)) => crate::parse_model(&m).and_then(|m| {
+            host.set_model(&m)?;
+            Ok(format!("model: {m} (la caché del servidor es por modelo)"))
+        }),
+        Command::Effort(None) => Ok(format!("effort: {}", host.effort().as_str())),
+        Command::Effort(Some(e)) => match Effort::parse(&e) {
+            Some(e) => {
+                host.set_effort(e);
+                Ok(format!("effort: {}", e.as_str()))
+            }
+            None => Err(Error::Config(format!(
+                "bad effort {e}; use none|low|high|max"
+            ))),
         },
-        "effort" => match arg {
-            Some(e) => match crate::deepseek::Effort::parse(e) {
-                Some(e) => {
-                    agent.set_effort(e);
-                    Ok(format!("effort: {}", e.as_str()))
-                }
-                None => Err(Error::Config(format!(
-                    "bad effort {e}; use none|low|high|max"
-                ))),
-            },
-            None => Ok(format!("effort: {}", agent.effort().as_str())),
-        },
-        "status" => Ok(agent.status()),
-        "clear" => agent
+        Command::Status => Ok(host.status()),
+        Command::Clear => host
             .clear()
             .map(|p| format!("sesión limpiada; log archivado en {p}")),
-        "compact" => agent.compact().map(|n| match n {
+        Command::Compact => host.compact().map(|n| match n {
             0 => "nada que compactar".to_string(),
             n => format!("compactado: {n} mensajes antiguos eliminados"),
         }),
-        "undo" => agent.undo().map(|n| match n {
+        Command::Undo => host.undo().map(|n| match n {
             0 => "nada que deshacer".to_string(),
             n => format!("deshecho el último turno: {n} mensajes eliminados"),
         }),
-        "exit" | "quit" => return true,
-        other => Ok(format!("comando desconocido /{other}; prueba /help")),
+        Command::Exit => return true,
     };
     match outcome {
-        Ok(text) => tui.push_line(text),
-        Err(e) => tui.push_line(format!("· {e}")),
+        Ok(text) => say(&text),
+        Err(e) => say(&format!("· {e}")),
     }
     false
 }
@@ -668,8 +765,13 @@ pub fn run(agent: &mut Agent) -> Result<()> {
                 let prompt = tui.take_prompt();
                 tui.push_line(format!("› {prompt}"));
                 if let Some(cmd) = prompt.strip_prefix('/') {
-                    if run_command(cmd, agent, &mut tui) {
-                        return Ok(());
+                    match parse_command(cmd) {
+                        Ok(cmd) => {
+                            if execute_command(cmd, agent, &mut |t| tui.push_line(t)) {
+                                return Ok(());
+                            }
+                        }
+                        Err(e) => tui.push_line(format!("· {e}")),
                     }
                     continue;
                 }
@@ -739,6 +841,30 @@ mod tests {
             parse_key(b"\x1b").is_none(),
             "bare Esc is ambiguous: read_key resolves it with a 20 ms poll"
         );
+    }
+
+    #[test]
+    fn multibyte_editing_wrapping_and_cursor() {
+        let mut t = Tui::new("h".into());
+        for c in "ñá😀".chars() {
+            t.handle_key(Key::Char(c));
+        }
+        assert_eq!(t.cursor, 3, "cursor counts chars, not bytes");
+        let (_, col) = t.cursor(10, 10);
+        assert!(col <= 10);
+        t.handle_key(Key::Backspace);
+        assert_eq!(t.input.iter().collect::<String>(), "ñá");
+        for line in wrap("ñá😀 emoji — raya", 3) {
+            assert!(line.chars().count() <= 3, "{line:?}");
+        }
+        assert_eq!(truncate("ñá😀x", 2), "ñá");
+
+        let mut t = Tui::new("h".into());
+        for c in "hola ñandú".chars() {
+            t.handle_key(Key::Char(c));
+        }
+        t.handle_key(Key::CtrlW);
+        assert_eq!(t.input.iter().collect::<String>(), "hola ");
     }
 
     #[test]
@@ -872,5 +998,130 @@ mod tests {
             t.display
         );
         assert_eq!(t.status, "listo");
+    }
+
+    struct Fake {
+        model: String,
+        effort: Effort,
+        images: bool,
+        cleared: bool,
+    }
+
+    impl Fake {
+        fn new() -> Fake {
+            Fake {
+                model: "deepseek-flash".into(),
+                effort: Effort::High,
+                images: false,
+                cleared: false,
+            }
+        }
+    }
+
+    impl CommandHost for Fake {
+        fn model(&self) -> &str {
+            &self.model
+        }
+        fn set_model(&mut self, model: &str) -> Result<()> {
+            crate::check_model_switch(model, self.images)?;
+            self.model = model.to_string();
+            Ok(())
+        }
+        fn effort(&self) -> Effort {
+            self.effort
+        }
+        fn set_effort(&mut self, effort: Effort) {
+            self.effort = effort;
+        }
+        fn status(&self) -> String {
+            format!("status {} {}", self.model, self.effort.as_str())
+        }
+        fn clear(&mut self) -> Result<String> {
+            self.cleared = true;
+            Ok("archivado".into())
+        }
+        fn compact(&mut self) -> Result<usize> {
+            Ok(2)
+        }
+        fn undo(&mut self) -> Result<usize> {
+            Ok(3)
+        }
+    }
+
+    fn run_cmd(input: &str, host: &mut Fake) -> (bool, String) {
+        let mut out = String::new();
+        let cmd = parse_command(input).unwrap();
+        let quit = execute_command(cmd, host, &mut |t| {
+            out.push_str(t);
+            out.push('\n');
+        });
+        (quit, out)
+    }
+
+    #[test]
+    fn parses_every_command() {
+        assert_eq!(parse_command("help").unwrap(), Command::Help);
+        assert_eq!(parse_command("model").unwrap(), Command::Model(None));
+        assert_eq!(
+            parse_command("model pro").unwrap(),
+            Command::Model(Some("pro".into()))
+        );
+        assert_eq!(
+            parse_command("model pro extra").unwrap(),
+            Command::Model(Some("pro".into()))
+        );
+        assert_eq!(
+            parse_command("effort low").unwrap(),
+            Command::Effort(Some("low".into()))
+        );
+        assert_eq!(parse_command("status").unwrap(), Command::Status);
+        assert_eq!(parse_command("undo").unwrap(), Command::Undo);
+        assert_eq!(parse_command("compact").unwrap(), Command::Compact);
+        assert_eq!(parse_command("clear").unwrap(), Command::Clear);
+        assert_eq!(parse_command("exit").unwrap(), Command::Exit);
+        assert_eq!(parse_command("quit").unwrap(), Command::Exit);
+        assert!(parse_command("nope").is_err());
+        assert!(parse_command("").is_err());
+    }
+
+    #[test]
+    fn executes_every_command() {
+        let mut host = Fake::new();
+        let (quit, out) = run_cmd("help", &mut host);
+        assert!(!quit);
+        assert!(out.contains("/model"));
+        let (quit, _) = run_cmd("exit", &mut host);
+        assert!(quit);
+        let (_, out) = run_cmd("model", &mut host);
+        assert!(out.contains("deepseek-flash"));
+        let (_, out) = run_cmd("model pro", &mut host);
+        assert!(out.contains("deepseek-v4-pro"));
+        assert_eq!(host.model, "deepseek-v4-pro");
+        let (_, out) = run_cmd("effort low", &mut host);
+        assert!(out.contains("effort: low"));
+        assert_eq!(host.effort, Effort::Low);
+        let (_, out) = run_cmd("status", &mut host);
+        assert!(out.contains("status deepseek-v4-pro low"));
+        let (_, out) = run_cmd("clear", &mut host);
+        assert!(host.cleared);
+        assert!(out.contains("archivado"));
+        let (_, out) = run_cmd("compact", &mut host);
+        assert!(out.contains("compactado: 2"));
+        let (_, out) = run_cmd("undo", &mut host);
+        assert!(out.contains("deshecho"));
+    }
+
+    #[test]
+    fn command_errors_are_reported_not_fatal() {
+        let mut host = Fake::new();
+        let (quit, out) = run_cmd("model deepseek-chat", &mut host);
+        assert!(!quit);
+        assert!(out.contains("retired"), "{out}");
+        host.images = true;
+        let (_, out) = run_cmd("model pro", &mut host);
+        assert!(out.contains("does not support images"), "{out}");
+        assert_eq!(host.model, "deepseek-flash", "model unchanged on error");
+        let (_, out) = run_cmd("effort bogus", &mut host);
+        assert!(out.contains("bad effort"), "{out}");
     }
 }
