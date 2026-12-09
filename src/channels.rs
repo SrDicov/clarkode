@@ -638,15 +638,18 @@ impl Channel for Discord {
 
     fn send(&mut self, chat: i64, text: &str) -> Result<()> {
         let path = format!("{}/api/v10/channels/{chat}/messages", self.api.prefix);
-        let body = serde_json::json!({ "content": text }).to_string();
         let auth = format!("Bot {}", self.token);
-        let (status, resp) =
-            http_request(&self.api, "POST", &path, Some(&auth), Some(body.as_bytes()))?;
-        if status != 200 && status != 201 {
-            return Err(Error::Http {
-                status,
-                body: String::from_utf8_lossy(&resp).into_owned(),
-            });
+        // Discord caps one message at 2000 chars; chunk like Telegram.
+        for part in split_message(text, 2000) {
+            let body = serde_json::json!({ "content": part }).to_string();
+            let (status, resp) =
+                http_request(&self.api, "POST", &path, Some(&auth), Some(body.as_bytes()))?;
+            if status != 200 && status != 201 {
+                return Err(Error::Http {
+                    status,
+                    body: String::from_utf8_lossy(&resp).into_owned(),
+                });
+            }
         }
         Ok(())
     }
@@ -913,21 +916,24 @@ impl Channel for WhatsApp {
             "{}/{}/{}/messages",
             self.api.prefix, WHATSAPP_GRAPH_VERSION, self.phone_id
         );
-        let body = serde_json::json!({
-            "messaging_product": "whatsapp",
-            "to": chat.to_string(),
-            "type": "text",
-            "text": { "body": text }
-        })
-        .to_string();
         let auth = format!("Bearer {}", self.token);
-        let (status, resp) =
-            http_request(&self.api, "POST", &path, Some(&auth), Some(body.as_bytes()))?;
-        if status != 200 {
-            return Err(Error::Http {
-                status,
-                body: String::from_utf8_lossy(&resp).into_owned(),
-            });
+        // WhatsApp caps one text body at 4096 chars; chunk like Telegram.
+        for part in split_message(text, 4096) {
+            let body = serde_json::json!({
+                "messaging_product": "whatsapp",
+                "to": chat.to_string(),
+                "type": "text",
+                "text": { "body": part }
+            })
+            .to_string();
+            let (status, resp) =
+                http_request(&self.api, "POST", &path, Some(&auth), Some(body.as_bytes()))?;
+            if status != 200 {
+                return Err(Error::Http {
+                    status,
+                    body: String::from_utf8_lossy(&resp).into_owned(),
+                });
+            }
         }
         Ok(())
     }

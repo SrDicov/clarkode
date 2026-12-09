@@ -78,6 +78,52 @@ const TMP_DIR: &str = "tmp";
 const COPY_BUF: usize = 64 * 1024;
 
 /// Bytes already persisted in a session's log (0 if it does not exist).
+const TITLE_FILE: &str = "title.txt";
+/// Title persisted next to a named session (`<dir>/title.txt`, one line).
+pub fn session_title(dir: &Path) -> Option<String> {
+    std::fs::read_to_string(dir.join(TITLE_FILE))
+        .ok()
+        .map(|s| s.trim().lines().next().unwrap_or("").to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn set_session_title(dir: &Path, title: &str) -> Result<()> {
+    let clean: String = title.chars().take(120).collect();
+    std::fs::write(dir.join(TITLE_FILE), format!("{clean}\n"))?;
+    Ok(())
+}
+
+/// Metadata for the session picker; best-effort, never fails listing.
+pub struct SessionInfo {
+    pub title: Option<String>,
+    pub msgs: usize,
+    pub size: u64,
+    pub cost_usd: f64,
+}
+
+pub fn session_info(dir: &Path) -> SessionInfo {
+    let msgs = replay(&dir.join(LOG_FILE)).map(|m| m.len()).unwrap_or(0);
+    let u = replay_usage(&dir.join(LOG_FILE));
+    SessionInfo {
+        title: session_title(dir),
+        msgs,
+        size: log_len(dir),
+        cost_usd: u.cost_usd,
+    }
+}
+
+/// Delete a session directory tree. Refuses while another process holds it.
+pub fn remove_session(dir: &Path) -> Result<()> {
+    if lock_is_held(dir) {
+        return Err(Error::Session(format!(
+            "{} is locked by another process",
+            dir.display()
+        )));
+    }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 pub fn log_len(dir: &Path) -> u64 {
     std::fs::metadata(dir.join(LOG_FILE))
         .map(|m| m.len())
@@ -357,6 +403,29 @@ impl Session {
         self.log.write_all(b"\n")?;
         self.messages.push(msg);
         Ok(self.seq - 1)
+    }
+
+    /// Rename this open session in place: move the directory, reopen the log
+    /// and lock file handles at the new path (the old dir inode follows the
+    /// rename, so only dir + paths change). Title is persisted too.
+    pub fn relabel(&mut self, new_dir: &Path, title: &str) -> Result<()> {
+        let new_dir = new_dir.to_path_buf();
+        if new_dir.exists() {
+            return Err(Error::Session(format!(
+                "session {} already exists",
+                new_dir.display()
+            )));
+        }
+        if let Some(parent) = new_dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // The lock fd and log fd point at inodes that move with the rename,
+        // so both keep working at the new path. Re-locking would deadlock
+        // against ourselves (flock is per open-file-description).
+        std::fs::rename(&self.dir, &new_dir)?;
+        self.dir = new_dir;
+        set_session_title(&self.dir, title)?;
+        Ok(())
     }
 
     /// Archive the log and start an empty session (the lock moves to the new file).

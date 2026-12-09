@@ -27,7 +27,7 @@ const MAX_DISPLAY_LINES: usize = 4000;
 /// Prompts kept for Up/Down; older ones are dropped.
 const MAX_HISTORY: usize = 1000;
 
-const HELP: &str = "\n/help  /model <flash|pro>  /effort <none|low|high|max>  /status\n/plan [on|off|toggle]  /session [list|<nombre>|new <nombre>]  /rename <viejo> <nuevo>  /models  /img <ruta>\n/undo  /compact  /clear  /exit\natajos: Enter envía · Ctrl-C cancela · PgUp/PgDn scroll · ↑/↓ historial · Ctrl-U/W borra · Ctrl-D sale";
+const HELP: &str = "\n/help  /model <flash|pro>  /effort <none|low|high|max>  /status\n/plan [on|off|toggle]  /session [list|<nombre>|new <nombre>|rm <nombre>]  /rename [<viejo>] <nuevo>  /models  /img <ruta>\n/undo  /compact  /clear  /exit\natajos: Enter envía · Ctrl-C cancela · PgUp/PgDn scroll · ↑/↓ historial · Ctrl-U/W borra · Ctrl-D sale";
 const SCROLL_STEP: usize = 5;
 /// Bare Esc vs the start of a sequence: how long we wait for more bytes.
 const ESC_WAIT: Duration = Duration::from_millis(20);
@@ -874,8 +874,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("model", "modelo: flash|pro|<nombre>"),
     ("effort", "esfuerzo: none|low|high|max"),
     ("plan", "modo solo lectura on|off|toggle"),
-    ("session", "lista, cambia o crea sesiones"),
-    ("rename", "renombra una sesión"),
+    ("session", "list|new|rm|cambia de sesión"),
+    ("rename", "renombra la sesión actual o <viejo> <nuevo>"),
     ("models", "modelos que anuncia el endpoint"),
     ("img", "preview de una imagen"),
     ("status", "estado de la sesión"),
@@ -962,6 +962,8 @@ pub trait CommandHost {
     fn switch_session(&mut self, name: Option<&str>) -> Result<String>;
     fn new_session(&mut self, name: &str) -> Result<String>;
     fn rename_session(&mut self, old: &str, new: &str) -> Result<String>;
+    fn rename_current(&mut self, new: &str) -> Result<String>;
+    fn remove_session(&mut self, name: &str) -> Result<String>;
     fn clear(&mut self) -> Result<String>;
     fn compact(&mut self) -> Result<usize>;
     fn undo(&mut self) -> Result<usize>;
@@ -1003,6 +1005,12 @@ impl CommandHost for Agent {
     }
     fn rename_session(&mut self, old: &str, new: &str) -> Result<String> {
         Agent::rename_session(self, old, new)
+    }
+    fn rename_current(&mut self, new: &str) -> Result<String> {
+        Agent::rename_current(self, new)
+    }
+    fn remove_session(&mut self, name: &str) -> Result<String> {
+        Agent::remove_session(self, name)
     }
     fn clear(&mut self) -> Result<String> {
         Agent::clear(self)
@@ -1062,13 +1070,20 @@ pub fn execute_command(
         Command::Session(arg) => match arg.as_deref() {
             None | Some("list") => host.session_list(),
             Some(rest) if rest.starts_with("new ") => host.new_session(rest[4..].trim()),
+            Some(rest) if rest.starts_with("rm ") => host.remove_session(rest[3..].trim()),
+            Some(rest) if rest == "new" || rest == "rm" => {
+                Err(Error::Config(format!("uso: /session {rest} <nombre>")))
+            }
             Some(name) => host.switch_session(Some(name)),
         },
         Command::Rename(arg) => {
             let mut it = arg.as_deref().unwrap_or("").split_whitespace();
             match (it.next(), it.next(), it.next()) {
+                (Some(new), None, None) => host.rename_current(new),
                 (Some(old), Some(new), None) => host.rename_session(old, new),
-                _ => Err(Error::Config("uso: /rename <viejo> <nuevo>".into())),
+                _ => Err(Error::Config(
+                    "uso: /rename <nuevo> | /rename <viejo> <nuevo>".into(),
+                )),
             }
         }
         Command::Clear => host
@@ -1795,10 +1810,16 @@ mod tests {
             Ok(format!("sesión nueva: {name}"))
         }
         fn rename_session(&mut self, old: &str, new: &str) -> Result<String> {
-            if old == "activa" {
-                return Err(Error::Config("cannot rename the active session".into()));
-            }
             Ok(format!("sesión {old} renombrada a {new}"))
+        }
+        fn rename_current(&mut self, new: &str) -> Result<String> {
+            Ok(format!("sesión actual renombrada a {new}"))
+        }
+        fn remove_session(&mut self, name: &str) -> Result<String> {
+            if name == "actual" {
+                return Err(Error::Config("cannot remove the active session".into()));
+            }
+            Ok(format!("sesión {name} eliminada"))
         }
         fn clear(&mut self) -> Result<String> {
             self.cleared = true;
@@ -1908,10 +1929,16 @@ mod tests {
         assert!(out.contains("deepseek-flash"), "{out}");
         let (_, out) = run_cmd("rename vieja nueva", &mut host);
         assert!(out.contains("renombrada a nueva"), "{out}");
-        let (_, out) = run_cmd("rename sola", &mut host);
-        assert!(out.contains("uso: /rename"), "{out}");
-        let (_, out) = run_cmd("rename activa x", &mut host);
+        let (_, out) = run_cmd("rename trabajo", &mut host);
+        assert!(out.contains("actual renombrada a trabajo"), "{out}");
+        let (_, out) = run_cmd("session rm vieja", &mut host);
+        assert!(out.contains("eliminada"), "{out}");
+        let (_, out) = run_cmd("session rm actual", &mut host);
         assert!(out.contains("active session"), "{out}");
+        let (_, out) = run_cmd("session rm", &mut host);
+        assert!(out.contains("uso: /session rm"), "{out}");
+        let (_, out) = run_cmd("rename activa x", &mut host);
+        assert!(out.contains("renombrada a x"), "{out}");
     }
 
     #[test]

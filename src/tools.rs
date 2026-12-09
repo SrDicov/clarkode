@@ -1,4 +1,4 @@
-//! Static tool dispatch: bash, read_file, write_file, edit_file.
+//! Static tool dispatch: bash, read_file, write_file, edit_file, subagent.
 
 use std::io::Read;
 use std::os::unix::process::CommandExt;
@@ -10,12 +10,26 @@ use serde::Deserialize;
 use crate::core::{INLINE_LIMIT, Result, ToolOutput};
 use crate::session::Session;
 
+/// Context the network agent hands to tools that spawn other processes.
+/// `depth` is 0 at the top level; a subagent runs at depth 1 and cannot
+/// spawn another (no recursion, no process bombs).
+pub struct ToolCtx<'a> {
+    pub model: &'a str,
+    pub effort: &'a str,
+    pub base_url: &'a str,
+    pub depth: u32,
+}
+
+/// Subagent defaults: a child turn gets at most this long unless asked.
+const DEFAULT_SUBAGENT_TIMEOUT_S: u64 = 300;
+
 pub const TOOLS_JSON: &[u8] = br#"[
 {"type":"function","function":{"name":"bash","description":"Run a shell command.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_s":{"type":"integer"}},"required":["command"]}}},
 {"type":"function","function":{"name":"read_file","description":"Read a text file.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},
 {"type":"function","function":{"name":"list_dir","description":"List one directory, names only.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":[]}}},
 {"type":"function","function":{"name":"write_file","description":"Write a text file, replacing it.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
-{"type":"function","function":{"name":"edit_file","description":"Replace exactly one occurrence of old with new.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}}}
+{"type":"function","function":{"name":"edit_file","description":"Replace exactly one occurrence of old with new.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}}},
+{"type":"function","function":{"name":"subagent","description":"Delegate one self-contained task to an isolated child clarkode (fresh session, same endpoint). Reply is the child's final answer. No nesting.","parameters":{"type":"object","properties":{"task":{"type":"string"},"model":{"type":"string"},"effort":{"type":"string","enum":["none","low","high","max"]},"timeout_s":{"type":"integer"}},"required":["task"]}}}
 ]"#;
 
 pub struct ToolRun {
@@ -329,14 +343,129 @@ fn list_dir(_session: &mut Session, args: &[u8]) -> Result<ToolRun> {
     Ok(ToolRun::ok(format!("{dir}:\n{}{note}", names.join("\n"))))
 }
 
+fn run_subagent(session: &mut Session, args: &[u8], ctx: Option<&ToolCtx>) -> Result<ToolRun> {
+    #[derive(Deserialize)]
+    struct Args {
+        task: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
+        #[serde(default)]
+        timeout_s: Option<u64>,
+    }
+    let a: Args = match serde_json::from_slice(args) {
+        Ok(a) => a,
+        Err(e) => {
+            return Ok(ToolRun::err(format!(
+                "error: invalid subagent arguments: {e}"
+            )));
+        }
+    };
+    let Some(ctx) = ctx else {
+        return Ok(ToolRun::err(
+            "error: subagent unavailable here (local build has no network agent)",
+        ));
+    };
+    if ctx.depth >= 1 {
+        return Ok(ToolRun::err(
+            "error: subagent nesting is not allowed (depth 1 is the ceiling)",
+        ));
+    }
+    if a.task.trim().is_empty() {
+        return Ok(ToolRun::err("error: subagent task is empty"));
+    }
+    let effort = a.effort.as_deref().unwrap_or(ctx.effort);
+    if !matches!(effort, "none" | "low" | "high" | "max") {
+        return Ok(ToolRun::err(format!(
+            "error: bad subagent effort {effort}; use none|low|high|max"
+        )));
+    }
+    let model = a.model.as_deref().unwrap_or(ctx.model);
+    let tag = format!("subagent-{}", std::process::id());
+    let child_session = session.dir.join("tmp").join(&tag);
+    let log_path = session.dir.join("tmp").join(format!("{tag}.log"));
+    let file = std::fs::File::create(&log_path)?;
+    let exe = std::env::current_exe()?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("ask")
+        .arg("--effort")
+        .arg(effort)
+        .arg("--model")
+        .arg(model)
+        .arg("--base-url")
+        .arg(ctx.base_url)
+        .arg(&a.task)
+        .env("CLARKODE_SESSION", &child_session)
+        .env("CLARKODE_SUBAGENT_DEPTH", (ctx.depth + 1).to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(file.try_clone()?))
+        .stderr(Stdio::from(file));
+    // SAFETY: setpgid/setrlimit are async-signal-safe and run between fork and exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let lim = libc::rlimit {
+                rlim_cur: MAX_FSIZE,
+                rlim_max: MAX_FSIZE,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &lim) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    let timeout = Duration::from_secs(
+        a.timeout_s
+            .unwrap_or(DEFAULT_SUBAGENT_TIMEOUT_S)
+            .min(MAX_TIMEOUT_S),
+    );
+    let (status, killed) = wait_with_timeout(&mut child, timeout)?;
+    std::fs::remove_dir_all(&child_session).ok();
+    let size = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+    let body = if size <= INLINE_LIMIT as u64 {
+        String::from_utf8_lossy(&std::fs::read(&log_path)?).into_owned()
+    } else {
+        let (id, size) = session.store_file(&log_path)?;
+        render_stored(session, id, size)?
+    };
+    std::fs::remove_file(&log_path).ok();
+    let code = status.and_then(|s| s.code());
+    let mut head = format!("subagent model: {model}\nexit: {}\n", code.unwrap_or(-1));
+    if killed {
+        head.push_str("killed: timeout or cancel\n");
+    }
+    head.push_str("----\n");
+    let text = format!("{head}{body}");
+    if code == Some(0) && !killed {
+        Ok(ToolRun::ok(text))
+    } else {
+        Ok(ToolRun::err(text))
+    }
+}
+
 /// Dispatch one tool call. Tool failures are results, not process errors.
 pub fn dispatch(session: &mut Session, name: &str, args: &[u8]) -> ToolRun {
+    dispatch_ctx(session, name, args, None)
+}
+
+/// Dispatch with the spawning context (model/endpoint/depth) subagent needs.
+pub fn dispatch_ctx(
+    session: &mut Session,
+    name: &str,
+    args: &[u8],
+    ctx: Option<&ToolCtx>,
+) -> ToolRun {
     let result = match name {
         "bash" => run_bash(session, args),
         "read_file" => read_file(session, args),
         "list_dir" => list_dir(session, args),
         "write_file" => write_file(session, args),
         "edit_file" => edit_file(session, args),
+        "subagent" => run_subagent(session, args, ctx),
         other => return ToolRun::err(format!("error: unknown tool {other}")),
     };
     match result {
@@ -367,8 +496,49 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["bash", "read_file", "list_dir", "write_file", "edit_file"]
+            [
+                "bash",
+                "read_file",
+                "list_dir",
+                "write_file",
+                "edit_file",
+                "subagent"
+            ]
         );
+    }
+
+    #[test]
+    fn subagent_guards_without_spawning() {
+        let dir = tmpdir("subguard");
+        let mut s = Session::open(&dir).unwrap();
+        // No ctx (local mode): refused before any spawn.
+        let r = dispatch(&mut s, "subagent", br#"{"task":"hola"}"#);
+        assert!(!r.ok && r.text.contains("unavailable"), "{}", r.text);
+        // Depth 1 (already a subagent): refused before any spawn.
+        let ctx = ToolCtx {
+            model: "m",
+            effort: "low",
+            base_url: "http://127.0.0.1:1/v1",
+            depth: 1,
+        };
+        let r = dispatch_ctx(&mut s, "subagent", br#"{"task":"hola"}"#, Some(&ctx));
+        assert!(!r.ok && r.text.contains("nesting"), "{}", r.text);
+        // Empty task and bad effort at depth 0: refused before any spawn.
+        let ctx0 = ToolCtx { depth: 0, ..ctx };
+        let r = dispatch_ctx(&mut s, "subagent", br#"{"task":"  "}"#, Some(&ctx0));
+        assert!(!r.ok && r.text.contains("empty"), "{}", r.text);
+        let r = dispatch_ctx(
+            &mut s,
+            "subagent",
+            br#"{"task":"hola","effort":"turbo"}"#,
+            Some(&ctx0),
+        );
+        assert!(
+            !r.ok && r.text.contains("bad subagent effort"),
+            "{}",
+            r.text
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

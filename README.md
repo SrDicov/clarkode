@@ -60,8 +60,8 @@ existe. `--system-file <ruta>` reemplaza esa lectura: nunca se cargan ambos.
 ## Comandos de la TUI
 
 `/help`, `/model <flash|pro>`, `/effort <none|low|high|max>`, `/status`,
-`/plan [on|off|toggle]`, `/session [list|<nombre>|new <nombre>]`,
-`/rename <viejo> <nuevo>`, `/models` (lista del endpoint con contexto, salida,
+`/plan [on|off|toggle]`, `/session [list|<nombre>|new <nombre>|rm <nombre>]`,
+`/rename [<viejo>] <nuevo>` (con un solo argumento renombra la sesión actual), `/models` (lista del endpoint con contexto, salida,
 modalidades y flags; `*` marca el modelo actual), `/img <ruta>` (preview PNG en
 half-blocks o tarjeta), `/undo`, `/compact`, `/clear`, `/exit`.
 
@@ -90,8 +90,13 @@ clarkode bot              # canal por defecto: telegram
 clarkode bot discord      # lista explícita (CLARKODE_CHANNELS=telegram,discord)
 ```
 
-Cada mensaje de un usuario permitido se ejecuta como un turno del agente y la
-respuesta se envía de vuelta al chat. Un mensaje que empieza por `/` se despacha
+Cada chat tiene su propio agente y su propia sesión persistente
+(`.clarkode/sessions/bot-<chat>/`), así dos usuarios nunca se mezclan el
+historial. Los errores de poll/send se registran pero no tumban el bot;
+las respuestas largas se trocean según el límite de cada plataforma
+(Telegram 4096, Discord 2000, WhatsApp 4096). Cada mensaje de un usuario
+permitido se ejecuta como un turno del agente y la respuesta se envía de
+vuelta al chat. Un mensaje que empieza por `/` se despacha
 con el mismo parser que la TUI (`/help`, `/models`, `/plan`, `/session`,
 `/status`, `/clear`, `/exit`...); `/exit` detiene el bot. Variables de Telegram:
 
@@ -152,7 +157,7 @@ nuevo es un módulo más una entrada en `NAMES`/`open()`.
 - `src/deepseek.rs` - wire OpenAI-compatible, SSE acotado, acumuladores, base64 streaming.
 - `src/transport.rs` - HTTP/1.1 síncrono, chunked, TLS, `poll(2)` + self-pipe de SIGINT.
 - `src/session.rs` - `events.jsonl` append-only, replay tolerante a torn write, result store FIFO.
-- `src/tools.rs` - dispatch estático: `bash`, `read_file`, `list_dir`, `write_file`, `edit_file`.
+- `src/tools.rs` - dispatch estático: `bash`, `read_file`, `list_dir`, `write_file`, `edit_file`, `subagent` (hijo `clarkode ask` aislado, profundidad 1).
 - `src/channels.rs` - bots de chat: trait `Channel`, adaptador de Telegram (Bot API oficial) y registro de plataformas.
 - `src/tui/` - TUI mínima sobre libc + ANSI (sin ratatui/crossterm):
   `mod.rs` (estado, comandos, bucle), `render.rs` (regiones, frame, footer,
@@ -216,8 +221,8 @@ Cada módulo tiene un contrato; se extiende implementándolo, no añadiendo capa
 
 ## Métricas medidas (x86_64-unknown-linux-musl, release)
 
-- Binario estático stripped: **1,83 MiB** (objetivo <2,5 MiB de la spec TUI,
+- Binario estático stripped: **1,86 MiB** (1.950.640 B; objetivo <2,5 MiB de la spec TUI,
   límite 5 MiB).
 - Cold start `--version`: **1 ms** (10 corridas).
-- VmHWM: **1.432 KiB** en TUI idle; **1.988 KiB** en un turno live con TLS,
+- VmHWM: **1.292 KiB** en TUI idle; **1.988 KiB** en un turno live con TLS,
   streaming y tool calling (medido en HEAD con el binario release).

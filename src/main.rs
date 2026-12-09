@@ -61,7 +61,7 @@ fn sessions_root() -> PathBuf {
 
 #[cfg(feature = "tls")]
 const SYSTEM_PROMPT: &str = "You are Clarkode, a minimal coding agent in the user's terminal. \
-You have tools: bash, read_file, list_dir, write_file, edit_file. Work in the current directory. \
+You have tools: bash, read_file, list_dir, write_file, edit_file, subagent. Use subagent for one self-contained side task (isolated child, fresh session, same endpoint); it cannot nest. Work in the current directory. \
 Inspect before editing; prefer small verifiable steps; verify with bash after changes. \
 Never invent file contents. If a tool fails, read the error and adapt. \
 Answer in the user's language, concise.";
@@ -611,10 +611,21 @@ struct Agent {
     model: String,
     effort: Effort,
     base: BaseUrl,
+    base_url: String,
     api_key: String,
     last_usage: Option<core::Usage>,
     metrics: core::Metrics,
     plan_mode: bool,
+    depth: u32,
+}
+
+#[cfg(feature = "tls")]
+fn subagent_depth() -> u32 {
+    // ponytail: env var set by the parent's subagent spawn; 0 elsewhere.
+    std::env::var("CLARKODE_SUBAGENT_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
 }
 
 #[cfg(feature = "tls")]
@@ -630,6 +641,7 @@ impl Agent {
             .map_err(|_| Error::Config("DEEPSEEK_API_KEY is not set".into()))?;
         let url = base_url.map(str::to_string).unwrap_or_else(base_url_env);
         let base = parse_base_url(&url)?;
+        let depth = subagent_depth();
         if base.is_deepseek() {
             deepseek::validate_model(&model)?;
         }
@@ -659,6 +671,7 @@ impl Agent {
             system_json: sys.into_boxed_slice(),
             model,
             effort,
+            base_url: url,
             base,
             api_key,
             last_usage: None,
@@ -671,6 +684,7 @@ impl Agent {
                 ..core::Metrics::default()
             },
             plan_mode: false,
+            depth,
         })
     }
 
@@ -722,7 +736,7 @@ impl Agent {
         Ok(out)
     }
 
-    fn session_list(&self) -> Result<String> {
+    fn session_rows(&self) -> Vec<(String, std::path::PathBuf)> {
         let mut rows = vec![("default".to_string(), session_dir(None))];
         let root = sessions_root();
         if let Ok(entries) = std::fs::read_dir(&root) {
@@ -735,9 +749,13 @@ impl Agent {
             }
         }
         rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    }
+
+    fn session_list(&self) -> Result<String> {
         let current = std::fs::canonicalize(&self.session.dir).ok();
         let mut out = String::from("sesiones:");
-        for (name, dir) in rows {
+        for (name, dir) in self.session_rows() {
             let is_current = current.is_some() && std::fs::canonicalize(&dir).ok() == current;
             let tag = if is_current {
                 " [actual]"
@@ -746,9 +764,37 @@ impl Agent {
             } else {
                 ""
             };
-            out.push_str(&format!("\n  {name}{tag}"));
+            let info = crate::session::session_info(&dir);
+            let title = info
+                .title
+                .as_deref()
+                .map(|t| format!(" \u{00b7} {t}"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "\n  {name}{tag}{title} \u{00b7} {} msgs \u{00b7} {:.1} KiB \u{00b7} ${:.4}",
+                info.msgs,
+                info.size as f64 / 1024.0,
+                info.cost_usd
+            ));
         }
+        out.push_str("\n/ session <nombre> cambia \u{00b7} /session new <n> crea \u{00b7} /session rm <n> borra \u{00b7} /rename <nuevo> renombra la actual");
         Ok(out)
+    }
+
+    fn remove_session(&mut self, name: &str) -> Result<String> {
+        validate_session_name(name)?;
+        let dir = named_session_dir(name);
+        let current = std::fs::canonicalize(&self.session.dir).ok();
+        if current.is_some() && current == std::fs::canonicalize(&dir).ok() {
+            return Err(Error::Config(
+                "cannot remove the active session; switch with /session first".into(),
+            ));
+        }
+        if !dir.is_dir() {
+            return Err(Error::Session(format!("no such session {name}")));
+        }
+        crate::session::remove_session(&dir)?;
+        Ok(format!("sesión {name} eliminada"))
     }
 
     fn switch_session(&mut self, name: Option<&str>) -> Result<String> {
@@ -775,12 +821,41 @@ impl Agent {
         let from = named_session_dir(old);
         let current = std::fs::canonicalize(&self.session.dir).ok();
         if current.is_some() && current == std::fs::canonicalize(&from).ok() {
-            return Err(Error::Config(
-                "cannot rename the active session; switch with /session first".into(),
-            ));
+            // Active session: rename in place and keep working there.
+            let to = named_session_dir(new);
+            self.session.relabel(&to, new)?;
+            return Ok(format!("sesión {old} renombrada a {new} (actual)"));
         }
         crate::session::rename_session(&sessions_root(), old, new)?;
+        let to = named_session_dir(new);
+        crate::session::set_session_title(&to, new)?;
         Ok(format!("sesión {old} renombrada a {new}"))
+    }
+
+    /// /rename <nuevo> with no old name: rename the active session.
+    fn rename_current(&mut self, new: &str) -> Result<String> {
+        validate_session_name(new)?;
+        let label = self
+            .session_rows()
+            .into_iter()
+            .find(|(_, d)| {
+                std::fs::canonicalize(d).ok() == std::fs::canonicalize(&self.session.dir).ok()
+            })
+            .map(|(n, _)| n)
+            .unwrap_or_else(|| "default".into());
+        if label == "default" {
+            // The default dir has no name to move to; set a title instead and
+            // move the contents into a named session.
+            let to = named_session_dir(new);
+            if to.exists() {
+                return Err(Error::Session(format!("session {new} already exists")));
+            }
+            let from = self.session.dir.clone();
+            self.session.relabel(&to, new)?;
+            let _ = from;
+            return Ok(format!("sesión default renombrada a {new} (actual)"));
+        }
+        self.rename_session(&label.clone(), new)
     }
 
     fn new_session(&mut self, name: &str) -> Result<String> {
@@ -912,7 +987,18 @@ impl Agent {
                                 .into(),
                         }
                     } else {
-                        tools::dispatch(&mut self.session, &call.name, &call.arguments)
+                        let ctx = tools::ToolCtx {
+                            model: &self.model,
+                            effort: self.effort.as_str(),
+                            base_url: &self.base_url,
+                            depth: self.depth,
+                        };
+                        tools::dispatch_ctx(
+                            &mut self.session,
+                            &call.name,
+                            &call.arguments,
+                            Some(&ctx),
+                        )
                     };
                     sink(AgentEvent::ToolDone {
                         ok: run.ok,
@@ -1441,6 +1527,9 @@ fn ask_cmd(args: &[String]) -> Result<()> {
 
 /// Drive the agent from chat platforms. The allowlist in the adapter is the
 /// security boundary: an allowed user gets the same bash access as the owner.
+/// Each chat gets its own Agent (own session dir), so two users/groups never
+/// interleave histories. Poll/send errors are logged, never fatal (except
+/// Ctrl-C cancellation).
 #[cfg(feature = "tls")]
 fn bot_cmd(args: &[String]) -> Result<()> {
     transport::install()?;
@@ -1460,16 +1549,16 @@ fn bot_cmd(args: &[String]) -> Result<()> {
         .iter()
         .map(|n| channels::open(n))
         .collect::<Result<_>>()?;
-    let mut agent = Agent::new(
-        default_model(),
-        Effort::High,
-        &session_dir(None),
-        None,
-        None,
-    )?;
+    // ponytail: one Agent per chat in memory, capped; sessions persist on disk
+    // under .clarkode/sessions/bot-<chat> so a restart keeps the history.
+    // Upgrade: evict LRU when the map grows past a few hundred chats.
+    let mut agents: std::collections::HashMap<i64, Agent> = std::collections::HashMap::new();
     eprintln!("clarkode: bot en {}", names.join(", "));
     loop {
         for platform in &mut platforms {
+            if transport::cancelled() {
+                return Ok(());
+            }
             let inbound = match platform.poll() {
                 Ok(v) => v,
                 Err(Error::Io(e))
@@ -1477,13 +1566,30 @@ fn bot_cmd(args: &[String]) -> Result<()> {
                 {
                     return Ok(());
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    eprintln!("clarkode: poll error (bot sigue): {e}");
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    continue;
+                }
             };
             for msg in inbound {
+                let agent = match agents.get_mut(&msg.chat) {
+                    Some(a) => a,
+                    None => {
+                        let dir = sessions_root().join(format!("bot-{}", msg.chat));
+                        match Agent::new(default_model(), Effort::High, &dir, None, None) {
+                            Ok(a) => agents.entry(msg.chat).or_insert(a),
+                            Err(e) => {
+                                eprintln!("clarkode: agent error chat {}: {e}", msg.chat);
+                                continue;
+                            }
+                        }
+                    }
+                };
                 if let Some(cmd) = msg.text.trim().strip_prefix('/') {
                     let mut out = String::new();
                     let quit = match tui::parse_command(cmd) {
-                        Ok(cmd) => tui::execute_command(cmd, &mut agent, &mut |t| {
+                        Ok(cmd) => tui::execute_command(cmd, agent, &mut |t| {
                             out.push_str(t);
                             out.push('\n');
                         }),
@@ -1492,7 +1598,9 @@ fn bot_cmd(args: &[String]) -> Result<()> {
                             false
                         }
                     };
-                    platform.send(msg.chat, out.trim_end())?;
+                    if let Err(e) = platform.send(msg.chat, out.trim_end()) {
+                        eprintln!("clarkode: send error chat {}: {e}", msg.chat);
+                    }
                     if quit {
                         return Ok(());
                     }
@@ -1508,12 +1616,17 @@ fn bot_cmd(args: &[String]) -> Result<()> {
                     agent.user_turn(&msg.text, None, &mut sink)
                 };
                 if let Err(e) = result {
+                    if matches!(e, Error::Cancelled) && transport::cancelled() {
+                        return Ok(());
+                    }
                     reply.push_str(&format!("· error: {e}"));
                 }
                 if reply.trim().is_empty() {
                     reply = "· (sin respuesta)".into();
                 }
-                platform.send(msg.chat, &reply)?;
+                if let Err(e) = platform.send(msg.chat, &reply) {
+                    eprintln!("clarkode: send error chat {}: {e}", msg.chat);
+                }
             }
         }
     }
