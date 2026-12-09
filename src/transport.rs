@@ -11,14 +11,19 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 #[cfg(feature = "tls")]
 use std::time::Duration;
 
-static SIGNAL_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
-static SIGNAL_READ_FD: AtomicI32 = AtomicI32::new(-1);
+/// Sentinel for "self-pipe not installed yet"; fds are never negative otherwise.
+const NO_FD: RawFd = -1;
+/// Scratch size for draining the cancellation pipe.
+const CANCEL_DRAIN_BUF: usize = 32;
+
+static SIGNAL_WRITE_FD: AtomicI32 = AtomicI32::new(NO_FD);
+static SIGNAL_READ_FD: AtomicI32 = AtomicI32::new(NO_FD);
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 
 // Async-signal-safe: atomic load + write(2) only.
 extern "C" fn on_sigint(_sig: libc::c_int) {
     let fd = SIGNAL_WRITE_FD.load(Ordering::Relaxed);
-    if fd >= 0 {
+    if fd != NO_FD {
         let b = b"x";
         // write(2) is async-signal-safe.
         // SAFETY: async-signal-safe write(2) of one static byte to a pipe fd;
@@ -60,14 +65,14 @@ pub fn cancelled() -> bool {
         return true;
     }
     let pipe = SIGNAL_READ_FD.load(Ordering::Relaxed);
-    if pipe >= 0 && drain_cancel(pipe) {
+    if pipe != NO_FD && drain_cancel(pipe) {
         CANCELLED.store(true, Ordering::SeqCst);
     }
     CANCELLED.load(Ordering::Relaxed)
 }
 
 fn drain_cancel(pipe: RawFd) -> bool {
-    let mut b = [0u8; 32];
+    let mut b = [0u8; CANCEL_DRAIN_BUF];
     // SAFETY: `b` is a valid writable buffer and `pipe` is a live, nonblocking fd.
     let n = unsafe { libc::read(pipe, b.as_mut_ptr() as *mut libc::c_void, b.len()) };
     n > 0
@@ -89,7 +94,7 @@ pub fn wait_fd(fd: RawFd, events: i16, timeout: Duration) -> io::Result<()> {
             revents: 0,
         },
     ];
-    let nfds = if cancel_fd >= 0 { 2 } else { 1 };
+    let nfds = if cancel_fd != NO_FD { 2 } else { 1 };
     loop {
         let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
         // SAFETY: fds is a valid array of nfds pollfd entries for the call.

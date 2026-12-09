@@ -89,6 +89,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 #[cfg(feature = "tls")]
 const TURN_DEADLINE: Duration = Duration::from_secs(600);
+/// Poll interval while sleeping between retries (keeps cancel responsive).
+#[cfg(feature = "tls")]
+const RETRY_POLL: Duration = Duration::from_millis(10);
 
 fn main() {
     if let Err(e) = run() {
@@ -744,8 +747,7 @@ where
                                 return Err(Error::Cancelled);
                             }
                             std::thread::sleep(
-                                Duration::from_millis(10)
-                                    .min(until.saturating_duration_since(Instant::now())),
+                                RETRY_POLL.min(until.saturating_duration_since(Instant::now())),
                             );
                         }
                         attempt += 1;

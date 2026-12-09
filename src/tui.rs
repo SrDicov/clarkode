@@ -16,6 +16,12 @@ const MAX_DISPLAY_LINES: usize = 4000;
 
 const HELP: &str = "\n/help  /model <flash|pro>  /effort <none|low|high|max>  /status\n/plan [on|off|toggle]  /session [list|<nombre>|new <nombre>]\n/undo  /compact  /clear  /exit\natajos: Enter envía · Ctrl-C cancela · PgUp/PgDn scroll · ↑/↓ historial · Ctrl-U/W borra · Ctrl-D sale";
 const SCROLL_STEP: usize = 5;
+/// Bare Esc vs the start of a sequence: how long we wait for more bytes.
+const ESC_WAIT: Duration = Duration::from_millis(20);
+/// Minimum gap between streaming redraws.
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// Longest escape sequence we buffer before giving up and treating it as Esc.
+const MAX_KEY_SEQ: usize = 8;
 
 /// Semantic role of a transcript line. Only the drawing layer turns it into ANSI,
 /// so wrapping and truncation always count real characters.
@@ -697,7 +703,7 @@ impl Terminal {
         loop {
             if buf.first() == Some(&0x1b) && buf.len() == 1 {
                 // Bare Esc vs the start of a sequence: wait briefly.
-                match transport::wait_fd(0, libc::POLLIN, Duration::from_millis(20)) {
+                match transport::wait_fd(0, libc::POLLIN, ESC_WAIT) {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::TimedOut => return Ok(Key::Esc),
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(Key::CtrlC),
@@ -711,7 +717,7 @@ impl Terminal {
             if let Some((key, _used)) = parse_key(&buf) {
                 return Ok(key);
             }
-            if buf.len() > 8 {
+            if buf.len() > MAX_KEY_SEQ {
                 return Ok(Key::Esc);
             }
         }
@@ -953,11 +959,11 @@ pub fn run(agent: &mut Agent) -> Result<()> {
                 }
                 tui.status = "generando…".into();
                 tui.draw(&mut term)?;
-                let mut last = Instant::now() - Duration::from_millis(20);
+                let mut last = Instant::now() - FRAME_INTERVAL;
                 let mut sink = |ev: AgentEvent<'_>| {
                     let structural = !matches!(ev, AgentEvent::Content(_));
                     tui.on_event(ev);
-                    if structural || last.elapsed() >= Duration::from_millis(16) {
+                    if structural || last.elapsed() >= FRAME_INTERVAL {
                         last = Instant::now();
                         if let Err(e) = tui.draw(&mut term) {
                             tui.draw_error = Some(e);

@@ -69,6 +69,19 @@ Ctrl-U/W borra, Ctrl-D sale. Ctrl-Z está deshabilitado dentro de la TUI.
 - `src/tui.rs` - TUI mínima sobre libc + ANSI (sin ratatui/crossterm): pantalla
   alternativa, modo raw, viewport con scroll, editor de línea e historial.
 
+## Costuras de extensión
+
+Cada módulo tiene un contrato; se extiende implementándolo, no añadiendo capas.
+
+| Módulo | Contrato | Para extenderlo |
+|---|---|---|
+| `core` | Tipos puros y política sin I/O: `StoredMessage`, `AssistantWire`, `ToolCall`, `Usage`, `retry_decision`, `turn_boundary`. | Un tipo nuevo entra aquí si lo comparten agente, sesión y tests. Nunca abre sockets ni ficheros. |
+| `deepseek` | Wire OpenAI-compatible: `request_len` + `write_request` (la misma fuente decide longitud y bytes), `SseReader`, `TurnAccumulator`, `Effort`. | Otro proveedor = módulo hermano que implemente esas tres piezas; `transport` y `session` no cambian. `validate_model` es el único punto que conoce modelos. |
+| `transport` | Sockets y TLS: `TlsStream::connect`, `write_head`, `read_head`/`Body`, `wait_fd`, `install` (self-pipe de SIGINT), `cancelled`. | Un transporte nuevo (otra TLS, otro framing) implementa `Read + Write` y reusa `wait_fd`; la cancelación es global al proceso. |
+| `tools` | `dispatch(&mut Session, name, args) -> ToolRun` y `TOOLS_JSON`. | Tool nueva = una rama en `dispatch`, una entrada en `TOOLS_JSON` y su mención en el system prompt (un test lo vigila). |
+| `session` | Log append-only con replay: `append`, `compact(keep_seq)`, `undo_last_turn`, `clear`, `store_reader`, `preview`. Un escritor por directorio (`.lock`). | Cualquier estado persistente nuevo va al log o a un fichero del directorio de sesión, nunca a variable global. |
+| `tui` | Frontend ANSI: `AgentEvent` (agente → UI) y el trait `CommandHost` (comandos → host). | Un frontend nuevo implementa `CommandHost` y consume `AgentEvent`; los comandos se testean sin terminal. |
+
 ## Límites conocidos
 
 - 1 MiB por línea/evento SSE, 4 MiB por buffer de turno, 16 MiB de historia en RAM.
