@@ -12,12 +12,24 @@ export DEEPSEEK_API_KEY=...
 clarkode ask "explica este repositorio"      # un turno con tools
 clarkode tui                                # TUI de pantalla completa (una hebra, ANSI)
 clarkode                                    # REPL
+clarkode doctor                             # valida clave, modelo, URL y handshake TLS
 clarkode local                              # sin red: JSONL {"tool":..,"args":..}
 clarkode ask --model pro --effort high --image foto.png "mira esto"
+clarkode tui --session trabajo --system-file persona.md
 ```
 
 `DEEPSEEK_BASE_URL` (default `https://api.deepseek.com`), `DEEPSEEK_MODEL`,
 `CLARKODE_SESSION` (default `.clarkode`) son las variables de entorno.
+`--session <nombre>` usa `.clarkode/sessions/<nombre>/`; `CLARKODE_SESSION` tiene precedencia.
+
+El system prompt es el de Clarkode más `AGENTS.md` del directorio actual si existe.
+`--system-file <ruta>` reemplaza esa lectura: nunca se cargan ambos.
+
+## Comandos de la TUI
+
+`/help`, `/model <flash|pro>`, `/effort <none|low|high|max>`, `/status`,
+`/undo`, `/compact`, `/clear`, `/exit`. Teclas: Enter envía, Ctrl-C cancela el
+turno, PgUp/PgDn scroll, ↑/↓ historial, Ctrl-U/W borra, Ctrl-D sale.
 
 ## Arquitectura
 

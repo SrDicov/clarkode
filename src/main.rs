@@ -88,6 +88,23 @@ fn run() -> Result<()> {
     }
 }
 
+#[cfg(feature = "tls")]
+fn validate_session_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Config(format!(
+            "invalid session name {name:?}: use [A-Za-z0-9._-], not . or .."
+        )))
+    }
+}
+
 fn session_dir(name: Option<&str>) -> PathBuf {
     if let Some(dir) = std::env::var_os("CLARKODE_SESSION") {
         return PathBuf::from(dir);
@@ -182,11 +199,11 @@ fn parse_ask(args: &[String]) -> Result<AskArgs> {
             }
             "--session" => {
                 i += 1;
-                session = Some(
-                    args.get(i)
-                        .ok_or_else(|| Error::Config("--session needs a name".into()))?
-                        .clone(),
-                );
+                let name = args
+                    .get(i)
+                    .ok_or_else(|| Error::Config("--session needs a name".into()))?;
+                validate_session_name(name)?;
+                session = Some(name.clone());
             }
             "--system-file" => {
                 i += 1;
@@ -762,11 +779,11 @@ fn tui_cmd(args: &[String]) -> Result<()> {
             }
             "--session" => {
                 i += 1;
-                session = Some(
-                    args.get(i)
-                        .ok_or_else(|| Error::Config("--session needs a name".into()))?
-                        .clone(),
-                );
+                let name = args
+                    .get(i)
+                    .ok_or_else(|| Error::Config("--session needs a name".into()))?;
+                validate_session_name(name)?;
+                session = Some(name.clone());
             }
             "--system-file" => {
                 i += 1;
@@ -853,6 +870,17 @@ fn repl() -> Result<()> {
 #[cfg(all(test, feature = "tls"))]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn session_names_are_sanitized() {
+        assert!(validate_session_name("trabajo").is_ok());
+        assert!(validate_session_name("a.b_c-1").is_ok());
+        assert!(validate_session_name("").is_err());
+        assert!(validate_session_name("..").is_err());
+        assert!(validate_session_name("../fuera").is_err());
+        assert!(validate_session_name("a/b").is_err());
+    }
 
     #[cfg(feature = "tls")]
     #[test]

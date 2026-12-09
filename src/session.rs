@@ -12,11 +12,14 @@ use crate::core::{
     json_escape_into,
 };
 
+const KEEP_ARCHIVES: usize = 10;
+
 pub struct Session {
     pub dir: PathBuf,
     pub seq: u32,
     pub messages: Vec<StoredMessage>,
     log: File,
+    _lock: File,
     next_result: u64,
     results_bytes: u64,
     results_budget: u64,
@@ -138,15 +141,25 @@ pub fn replay(path: &Path) -> Result<Vec<StoredMessage>> {
 }
 
 fn open_log(path: &Path) -> Result<File> {
-    let log = OpenOptions::new().create(true).append(true).open(path)?;
-    // One writer per session: two processes appending lines would corrupt the log.
-    if unsafe { libc::flock(log.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    Ok(OpenOptions::new().create(true).append(true).open(path)?)
+}
+
+/// One writer per session directory. The lock lives on a fixed file so it
+/// survives /clear rotating events.jsonl.
+fn lock_session(dir: &Path) -> Result<File> {
+    let path = dir.join(".lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(Error::Session(format!(
             "{} is locked by another process",
             path.display()
         )));
     }
-    Ok(log)
+    Ok(lock)
 }
 
 impl Session {
@@ -161,6 +174,7 @@ impl Session {
         let log_path = dir.join("events.jsonl");
         let messages = replay(&log_path)?;
         let seq = messages.last().map(|m| m.seq + 1).unwrap_or(1);
+        let lock = lock_session(dir)?;
         let log = open_log(&log_path)?;
         let mut max_id = 0u64;
         let mut results_bytes = 0u64;
@@ -185,6 +199,7 @@ impl Session {
             seq,
             messages,
             log,
+            _lock: lock,
             next_result: max_id + 1,
             results_bytes,
             results_budget,
@@ -244,6 +259,7 @@ impl Session {
         let archived = self.dir.join(format!("events.{stamp}.jsonl"));
         std::fs::rename(&log_path, &archived)?;
         self.log = open_log(&log_path)?;
+        self.prune_archives(KEEP_ARCHIVES)?;
         self.messages.clear();
         self.seq = 1;
         self.history_bytes = 0;
@@ -313,6 +329,29 @@ impl Session {
     #[cfg(test)]
     pub fn set_history_limit(&mut self, limit: u64) {
         self.history_limit = limit;
+    }
+
+    fn prune_archives(&self, keep: usize) -> Result<()> {
+        let mut archives: Vec<(u128, PathBuf)> = Vec::new();
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(stamp) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix("events."))
+                .and_then(|n| n.strip_suffix(".jsonl"))
+                .and_then(|n| n.parse::<u128>().ok())
+            else {
+                continue;
+            };
+            archives.push((stamp, entry.path()));
+        }
+        archives.sort_unstable();
+        while archives.len() > keep {
+            let (_, path) = archives.remove(0);
+            std::fs::remove_file(path)?;
+        }
+        Ok(())
     }
 
     fn result_path(&self, id: u64) -> PathBuf {
@@ -601,6 +640,60 @@ mod tests {
         let s = Session::open(&dir).unwrap();
         assert_eq!(s.messages.len(), 2);
         assert_eq!(&*s.messages[0].wire, b"turno1");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn clear_keeps_a_bounded_number_of_archives() {
+        let dir = tmpdir("prune");
+        let mut s = Session::open(&dir).unwrap();
+        for i in 0..(KEEP_ARCHIVES + 3) {
+            s.append(msg(Role::User, format!("m{i}").as_bytes()))
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            s.clear().unwrap();
+        }
+        let archives = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_str()
+                    .and_then(|n| n.strip_prefix("events."))
+                    .and_then(|n| n.strip_suffix(".jsonl"))
+                    .and_then(|n| n.parse::<u128>().ok())
+                    .is_some()
+            })
+            .count();
+        assert_eq!(archives, KEEP_ARCHIVES);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mixed_compact_and_undo_replay() {
+        let dir = tmpdir("mixed");
+        let mut s = Session::open(&dir).unwrap();
+        s.append(msg(Role::User, b"t1")).unwrap();
+        s.append(msg(Role::Assistant, b"a1")).unwrap();
+        s.append(msg(Role::User, b"t2")).unwrap();
+        s.append(msg(Role::Assistant, b"a2")).unwrap();
+        s.append(msg(Role::User, b"t3")).unwrap();
+        s.append(msg(Role::Assistant, b"a3")).unwrap();
+        let keep = s.messages[4].seq; // t3
+        s.compact(keep).unwrap();
+        s.append(msg(Role::User, b"t4")).unwrap();
+        s.append(msg(Role::Assistant, b"a4")).unwrap();
+        s.undo_last_turn().unwrap();
+        s.append(msg(Role::User, b"t5")).unwrap();
+        drop(s);
+        let s = Session::open(&dir).unwrap();
+        let wires: Vec<&str> = s
+            .messages
+            .iter()
+            .map(|m| std::str::from_utf8(&m.wire).unwrap())
+            .collect();
+        assert_eq!(wires, ["t3", "a3", "t5"]);
         std::fs::remove_dir_all(&dir).ok();
     }
 
