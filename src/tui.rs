@@ -927,6 +927,18 @@ mod tests {
     }
 
     #[test]
+    fn degenerate_terminal_sizes_do_not_panic() {
+        let t = tui();
+        for (rows, cols) in [(0, 0), (1, 1), (5, 3), (300, 100)] {
+            let f = t.frame(rows, cols);
+            assert_eq!(f.len(), rows.max(3));
+            let (r, c) = t.cursor(rows, cols);
+            assert!(r >= 2, "cursor row inside the frame: {r}");
+            assert!(c <= cols.max(1), "cursor col {c} <= {cols}");
+        }
+    }
+
+    #[test]
     fn scroll_moves_the_viewport() {
         let mut t = Tui::new("h".into());
         for i in 0..30 {

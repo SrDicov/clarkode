@@ -130,7 +130,11 @@ impl<R: Read> SseReader<R> {
     }
 
     fn end_line(&mut self) -> Result<bool> {
-        let line = std::mem::take(&mut self.line);
+        let mut line = std::mem::take(&mut self.line);
+        // A UTF-8 BOM before the first field would hide `data:`.
+        if line.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            line.drain(..3);
+        }
         let dispatched = if line.is_empty() {
             !self.data.is_empty() || !self.event.is_empty()
         } else if line[0] == b':' {
@@ -689,6 +693,11 @@ mod tests {
     fn sse_crlf_and_cr() {
         assert_eq!(events(b"data: a\r\n\r\n"), vec!["a".to_string()]);
         assert_eq!(events(b"data: a\r\r"), vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn sse_utf8_bom_is_stripped() {
+        assert_eq!(events(b"\xef\xbb\xbfdata: x\n\n"), vec!["x".to_string()]);
     }
 
     #[test]

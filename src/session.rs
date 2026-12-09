@@ -753,6 +753,31 @@ mod tests {
     }
 
     #[test]
+    fn no_fd_leak_across_clear_and_compact() {
+        fn fds_under(dir: &Path) -> usize {
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+                .filter(|p| p.starts_with(dir))
+                .count()
+        }
+        let dir = tmpdir("fds");
+        let mut s = Session::open(&dir).unwrap();
+        for i in 0..50u32 {
+            s.append(msg(Role::User, format!("m{i}").as_bytes()))
+                .unwrap();
+            if i % 2 == 0 {
+                s.clear().unwrap();
+            } else {
+                let keep = s.messages.last().unwrap().seq;
+                s.compact(keep).unwrap();
+            }
+        }
+        assert!(fds_under(&dir) <= 2, "fd leak: {}", fds_under(&dir));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn result_store_fifo() {
         let dir = tmpdir("fifo");
         let mut s = Session::open_with_budget(&dir, 10).unwrap();

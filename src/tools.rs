@@ -1,7 +1,7 @@
 //! Static tool dispatch: bash, read_file, write_file, edit_file.
 
+use std::io::Read;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -142,7 +142,15 @@ fn read_file(session: &mut Session, args: &[u8]) -> Result<ToolRun> {
             )));
         }
     };
-    let size = std::fs::metadata(&a.path)?.len();
+    let meta = std::fs::metadata(&a.path)?;
+    if !meta.file_type().is_file() {
+        // /dev/zero, FIFOs, directories: reading them has no natural end.
+        return Ok(ToolRun::err(format!(
+            "error: {} is not a regular file",
+            a.path
+        )));
+    }
+    let size = meta.len();
     if size <= INLINE_LIMIT as u64 {
         let bytes = std::fs::read(&a.path)?;
         let out = ToolOutput::Inline(
@@ -152,8 +160,20 @@ fn read_file(session: &mut Session, args: &[u8]) -> Result<ToolRun> {
         );
         return Ok(ToolRun::ok(out.text()));
     }
-    let (id, size) = session.store_file(Path::new(&a.path))?;
-    Ok(ToolRun::ok(render_stored(session, id, size)?))
+    // ponytail: at most 8 MiB of a file is stored; upgrade by paging the rest
+    // through the result store with a user-provided byte range.
+    const MAX_READ: u64 = 8 << 20;
+    let mut f = std::fs::File::open(&a.path)?;
+    let (id, stored) = session.store_reader(&mut f.by_ref().take(MAX_READ))?;
+    let note = if size > stored {
+        format!(" (truncated, file is {size} bytes)")
+    } else {
+        String::new()
+    };
+    Ok(ToolRun::ok(format!(
+        "[stored results/{id}.txt, {stored} bytes{note}]\n{}",
+        session.preview(id, 2 * 1024, 2 * 1024)?
+    )))
 }
 
 fn write_file(_session: &mut Session, args: &[u8]) -> Result<ToolRun> {
@@ -215,7 +235,12 @@ fn edit_file(_session: &mut Session, args: &[u8]) -> Result<ToolRun> {
         )));
     }
     let out = text.replacen(&a.old, &a.new, 1);
-    std::fs::write(&a.path, out.as_bytes())?;
+    let tmp = format!("{}.clarkode-tmp", a.path);
+    std::fs::write(&tmp, out.as_bytes())?;
+    if let Err(e) = std::fs::rename(&tmp, &a.path) {
+        std::fs::remove_file(&tmp).ok();
+        return Err(e.into());
+    }
     Ok(ToolRun::ok(format!("edited {}", a.path)))
 }
 
@@ -294,6 +319,7 @@ mod tests {
         );
         assert!(e.ok, "{}", e.text);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "uno tres uno");
+        assert!(!std::path::Path::new(&format!("{}.clarkode-tmp", path.display())).exists());
 
         let e2 = dispatch(
             &mut s,
@@ -316,6 +342,22 @@ mod tests {
         let r = dispatch(&mut s, "bash", b"{not json");
         assert!(!r.ok);
         assert!(r.text.starts_with("error: invalid bash arguments"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn read_file_rejects_unbounded_sources() {
+        let dir = tmpdir("devzero");
+        let mut s = Session::open(&dir).unwrap();
+        let r = dispatch(&mut s, "read_file", br#"{"path":"/dev/zero"}"#);
+        assert!(!r.ok, "{}", r.text);
+        assert!(r.text.contains("not a regular file"), "{}", r.text);
+        let r = dispatch(
+            &mut s,
+            "read_file",
+            format!(r#"{{"path":"{}"}}"#, dir.display()).as_bytes(),
+        );
+        assert!(!r.ok);
         std::fs::remove_dir_all(&dir).ok();
     }
 
