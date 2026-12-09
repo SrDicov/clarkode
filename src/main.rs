@@ -646,6 +646,7 @@ struct Agent {
     tools_json: Box<[u8]>,
     pre_tool_hooks: Vec<String>,
     mcp_servers: Vec<mcp::McpServer>,
+    ignored_project_executables: usize,
 }
 
 #[cfg(feature = "tls")]
@@ -696,11 +697,10 @@ impl Agent {
         // Extensions are discovered and frozen here, once per session open:
         // skills index rides the system prompt, plugin tools ride
         // tools_json. Neither mutates afterwards (cache prefix stability).
-        let pre_tool_hooks = cfg.pre_tool_hooks();
+        let (pre_tool_hooks, global_plugins) = config::load_global_executables()?;
         let (ext, mcp_servers) = {
             let skills = tools::discover_skills_in(&tools::skill_roots());
-            let specs: Vec<tools::PluginSpec> = cfg
-                .plugins
+            let specs: Vec<tools::PluginSpec> = global_plugins
                 .iter()
                 .map(|pl| tools::PluginSpec {
                     command: pl.command.clone(),
@@ -795,6 +795,7 @@ impl Agent {
             tools_json,
             pre_tool_hooks,
             mcp_servers,
+            ignored_project_executables: cfg.ignored_project_executables,
         })
     }
 
@@ -889,6 +890,12 @@ impl Agent {
         );
         if self.yolo {
             out.push_str("\n  --yolo: activo (todo allow)");
+        }
+        if self.ignored_project_executables > 0 {
+            out.push_str(&format!(
+                "\n  ejecutables de proyecto ignorados (hooks/plugins/mcp de .clarkode/config.json): {}",
+                self.ignored_project_executables
+            ));
         }
         if !self.pre_tool_hooks.is_empty() {
             out.push_str(&format!(

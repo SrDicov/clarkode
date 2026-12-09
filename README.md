@@ -122,6 +122,12 @@ próximo turno). Un servidor roto cuenta como omitido, nunca fatal.
 }
 ```
 
+Seguridad de ejecutables: `hooks`, `plugins` y `mcpServers` solo se leen
+de la config global (`~/.config/clarkode/config.json`, o `CLARKODE_CONFIG`).
+Los declarados en `.clarkode/config.json` de un proyecto se ignoran siempre
+— clonar un repo no debe ejecutar su código al hacer `cd` — y `/permissions`
+cuenta cuántos fueron ignorados.
+
 Hooks `pre_tool`: cada comando de `hooks.pre_tool` recibe
 `{"event":"pre_tool","tool":"...","arguments":{...}}` por stdin antes de
 permisos. `exit 0` permite, `exit 2` bloquea (su salida va al modelo como

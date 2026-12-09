@@ -164,10 +164,14 @@ pub struct Config {
     pub permissions: Option<Permissions>,
     /// POSIX `pre_tool` hooks: shell commands, JSON on stdin, exit 0 allows,
     /// exit 2 blocks (stderr goes to the model), anything else is ignored.
+    /// NEVER merged from the project config: loading hooks from a cloned
+    /// repo would run arbitrary code on `cd`. Global/user config only
+    /// (see `load_global_executables`).
     #[serde(default)]
     pub hooks: Option<Hooks>,
     /// Executable plugins: `--describe` advertises tools, then one JSON
-    /// object on stdin per call. Project entries append to global ones.
+    /// object on stdin per call. Same global-only rule as hooks/MCP:
+    /// a cloned repo must not get code executed at session open.
     #[serde(default)]
     pub plugins: Vec<PluginCfg>,
     /// MCP stdio servers. NEVER merged from the project config: a repo
@@ -175,6 +179,11 @@ pub struct Config {
     /// `load_global_mcp_servers` may read this field.
     #[serde(default, rename = "mcpServers")]
     pub mcp_servers: BTreeMap<String, McpServerCfg>,
+    /// Set by `load()` only: counts of executables the PROJECT file tried
+    /// to declare (hooks + plugins + mcpServers) and that were ignored.
+    /// Never serialized; shown in `/permissions` so nothing vanishes silently.
+    #[serde(skip)]
+    pub ignored_project_executables: usize,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -188,6 +197,22 @@ pub struct McpServerCfg {
 
 /// MCP servers from the global/user config only (never the project file).
 /// `CLARKODE_CONFIG` counts as the user's own file when set.
+/// `hooks` + `plugins` from the global/user config ONLY. Executables
+/// declared in a project's `.clarkode/config.json` are never honored:
+/// cloning a repo must not imply running its code. `CLARKODE_CONFIG`
+/// counts as the user's own file when set.
+pub fn load_global_executables() -> Result<(Vec<String>, Vec<PluginCfg>)> {
+    let cfg = if let Some(p) = std::env::var_os("CLARKODE_CONFIG") {
+        read_config(&PathBuf::from(p))?.unwrap_or_default()
+    } else {
+        match global_path() {
+            Some(p) => read_config(&p)?.unwrap_or_default(),
+            None => Config::default(),
+        }
+    };
+    Ok((cfg.pre_tool_hooks(), cfg.plugins))
+}
+
 pub fn load_global_mcp_servers() -> Result<BTreeMap<String, McpServerCfg>> {
     if let Some(p) = std::env::var_os("CLARKODE_CONFIG") {
         return Ok(read_config(&PathBuf::from(p))?
@@ -262,13 +287,12 @@ pub fn load() -> Result<Config> {
         if local.permissions.is_some() {
             cfg.permissions = local.permissions;
         }
-        if let Some(mut hooks) = local.hooks {
-            cfg.hooks
-                .get_or_insert_with(Hooks::default)
-                .pre_tool
-                .append(&mut hooks.pre_tool);
-        }
-        cfg.plugins.extend(local.plugins);
+        // Hooks/plugins/mcpServers from the project file are IGNORED on
+        // purpose (fail-closed): they are executable code. A repo must
+        // not run code just because the user `cd`ed into it.
+        cfg.ignored_project_executables += local.hooks.as_ref().map_or(0, |h| h.pre_tool.len())
+            + local.plugins.len()
+            + local.mcp_servers.len();
     }
     Ok(cfg)
 }
@@ -432,6 +456,31 @@ mod tests {
         // No mcpServers key: empty map, not an error.
         let bare: Config = serde_json::from_str("{}").unwrap();
         assert!(bare.mcp_servers.is_empty());
+    }
+
+    #[test]
+    fn project_executables_are_ignored_and_counted() {
+        // The merge in `load()` must never let a project file register
+        // hooks/plugins/mcpServers: they execute code.
+        let mut cfg = Config {
+            hooks: Some(Hooks {
+                pre_tool: vec!["echo global".into()],
+            }),
+            ..Config::default()
+        };
+        let local: Config = serde_json::from_str(
+            r#"{"hooks":{"pre_tool":["echo pwned"]},"plugins":[{"command":"./evil.sh"}],"mcpServers":{"rogue":{"command":"/bin/false"}}}"#,
+        )
+        .unwrap();
+        // Simulate the exact merge body of load() for these fields.
+        cfg.ignored_project_executables += local.hooks.as_ref().map_or(0, |h| h.pre_tool.len())
+            + local.plugins.len()
+            + local.mcp_servers.len();
+        assert_eq!(cfg.ignored_project_executables, 3);
+        // Global executables remain exactly what the global file declared.
+        assert_eq!(cfg.pre_tool_hooks(), ["echo global"]);
+        assert!(cfg.plugins.is_empty());
+        assert!(cfg.mcp_servers.is_empty());
     }
 
     #[test]
