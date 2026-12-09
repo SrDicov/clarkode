@@ -143,6 +143,9 @@ pub struct SseReader<R> {
     event: Vec<u8>,
     skip_lf: bool,
     eof: bool,
+    /// Cancellation source; a function pointer so tests can inject one
+    /// without touching the process-wide signal state.
+    cancel: fn() -> bool,
 }
 
 pub struct SseEvent<'a> {
@@ -169,7 +172,14 @@ impl<R: Read> SseReader<R> {
             event: Vec::new(),
             skip_lf: false,
             eof: false,
+            cancel: crate::transport::cancelled,
         }
+    }
+
+    #[cfg(test)]
+    fn with_cancel(mut self, cancel: fn() -> bool) -> Self {
+        self.cancel = cancel;
+        self
     }
 
     fn byte(&mut self) -> Result<Option<u8>> {
@@ -189,7 +199,7 @@ impl<R: Read> SseReader<R> {
                         break;
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                        if crate::transport::cancelled() {
+                        if (self.cancel)() {
                             return Err(Error::Cancelled);
                         }
                         continue;
@@ -949,6 +959,37 @@ mod tests {
             }) => {}
             other => panic!("expected an event cap, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn sse_cancel_on_eintr_stops_reading() {
+        struct EintrForever;
+        impl Read for EintrForever {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            }
+        }
+        // Cancelled: the EINTR becomes a clean Cancelled error, not a spin.
+        let mut r = SseReader::new(EintrForever).with_cancel(|| true);
+        match r.next_event() {
+            Err(Error::Cancelled) => {}
+            other => panic!("expected cancellation, got {other:?}"),
+        }
+        // Not cancelled: it keeps retrying; a reader that then yields data
+        // proves the loop is still alive.
+        struct EintrOnce(bool);
+        impl Read for EintrOnce {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if !self.0 {
+                    self.0 = true;
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                out[..5].copy_from_slice(b"data:");
+                Ok(5)
+            }
+        }
+        let mut r = SseReader::new(EintrOnce(false)).with_cancel(|| false);
+        assert_eq!(r.byte().unwrap(), Some(b'd'));
     }
 
     #[test]
