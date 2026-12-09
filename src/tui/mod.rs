@@ -143,40 +143,25 @@ extern "C" fn on_sigwinch(_sig: libc::c_int) {
     RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Hard word-wrap by character count (wide glyphs count as one).
-pub fn wrap(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
-    let mut out = Vec::new();
-    for raw in text.split('\n') {
-        let mut cur = String::new();
-        let mut cur_w = 0;
-        for word in raw.split_inclusive(' ') {
-            let wlen = word.chars().count();
-            if cur_w > 0 && cur_w + wlen > width {
-                out.push(std::mem::take(&mut cur));
-                cur_w = 0;
-            }
-            if wlen > width {
-                for ch in word.chars() {
-                    if cur_w == width {
-                        out.push(std::mem::take(&mut cur));
-                        cur_w = 0;
-                    }
-                    cur.push(ch);
-                    cur_w += 1;
-                }
-            } else {
-                cur.push_str(word);
-                cur_w += wlen;
-            }
-        }
-        out.push(cur);
-    }
-    out
-}
-
 /// Split raw assistant text into plain segments and fenced code segments.
 /// `None` code = plain Markdown text.
+/// Byte length of the first complete Markdown block: it ends at a blank line
+/// outside an open fence. `None` means the stream is still inside a block.
+fn closed_block_len(s: &str) -> Option<usize> {
+    let mut fence = false;
+    let mut pos = 0;
+    for line in s.split_inclusive('\n') {
+        if line.trim_start().starts_with("```") {
+            fence = !fence;
+        }
+        pos += line.len();
+        if !fence && line.trim().is_empty() {
+            return Some(pos);
+        }
+    }
+    None
+}
+
 fn split_fences(text: &str) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
     let mut plain = String::new();
@@ -424,7 +409,20 @@ impl Tui {
 
     pub fn push_stream(&mut self, s: &str) {
         self.stream.push_str(s);
+        self.freeze_closed_blocks();
         self.scroll = 0;
+    }
+
+    /// Move every completed Markdown block (blank-line separated, fences
+    /// closed) from the in-flight stream to the transcript, rendering it once.
+    /// Only the open tail is re-rendered per frame.
+    fn freeze_closed_blocks(&mut self) {
+        while let Some(cut) = closed_block_len(&self.stream) {
+            let block: String = self.stream.drain(..cut).collect();
+            for line in markdown::render(&block, self.cols) {
+                self.push_block(Block::plain(line));
+            }
+        }
     }
 
     pub fn commit_stream(&mut self) {
@@ -1219,9 +1217,6 @@ mod tests {
         assert!(col <= 10);
         t.handle_key(Key::Backspace);
         assert_eq!(t.input.iter().collect::<String>(), "ñá");
-        for line in wrap("ñá😀 emoji — raya", 3) {
-            assert!(line.chars().count() <= 3, "{line:?}");
-        }
         assert_eq!(truncate("ñá😀x", 2), "ñá");
 
         let mut t = Tui::new("h".into());
@@ -1230,16 +1225,6 @@ mod tests {
         }
         t.handle_key(Key::CtrlW);
         assert_eq!(t.input.iter().collect::<String>(), "hola ");
-    }
-
-    #[test]
-    fn wrapping_respects_width_and_newlines() {
-        assert_eq!(wrap("hola mundo", 5), vec!["hola ", "mundo"]);
-        assert_eq!(wrap("a\nb", 10), vec!["a", "b"]);
-        assert_eq!(wrap("abcdefgh", 3), vec!["abc", "def", "gh"]);
-        for line in wrap("una línea bastante larga con palabras", 7) {
-            assert!(line.chars().count() <= 7, "{line:?}");
-        }
     }
 
     fn tui() -> Tui {
@@ -1411,24 +1396,6 @@ mod tests {
     }
 
     #[test]
-    fn fuzz_wrap_respects_width() {
-        let mut st = 0xabcdef01_23456789;
-        for _ in 0..5000 {
-            let width = (crate::core::test_rand(&mut st) % 40 + 1) as usize;
-            let len = (crate::core::test_rand(&mut st) % 200) as usize;
-            let text: String = (0..len)
-                .map(|_| {
-                    char::from_u32((crate::core::test_rand(&mut st) % 0x10ffff) as u32)
-                        .unwrap_or('x')
-                })
-                .collect();
-            for line in wrap(&text, width) {
-                assert!(line.chars().count() <= width, "{line:?} > {width}");
-            }
-        }
-    }
-
-    #[test]
     fn degenerate_terminal_sizes_do_not_panic() {
         let t = tui();
         for (rows, cols) in [(0, 0), (1, 1), (5, 3), (300, 100)] {
@@ -1503,7 +1470,6 @@ mod tests {
                 .any(|s| s.style == Style::Error && s.text == "boom")
         }));
         assert_eq!(theme::ansi(Style::Error), "\x1b[31m");
-        assert_eq!(theme::ansi(Style::Assistant), "");
     }
 
     fn mouse(button: MouseButton, x: usize, y: usize) -> Mouse {
@@ -1513,6 +1479,40 @@ mod tests {
             button,
             press: true,
             motion: false,
+        }
+    }
+
+    #[test]
+    fn ctrl_o_toggles_details() {
+        let mut t = Tui::new("h".into());
+        assert!(!t.details);
+        t.handle_key(Key::CtrlO);
+        assert!(t.details);
+        t.handle_key(Key::CtrlO);
+        assert!(!t.details);
+    }
+
+    #[test]
+    fn fuzz_render_never_panics() {
+        let mut st = 0x0bad_cafe_1234_5678u64;
+        let mut t = Tui::new("h".into());
+        for _ in 0..5000 {
+            let len = (crate::core::test_rand(&mut st) % 120) as usize;
+            let text: String = (0..len)
+                .map(|_| {
+                    char::from_u32((crate::core::test_rand(&mut st) % 0x3000) as u32).unwrap_or('x')
+                })
+                .collect();
+            let cols = (crate::core::test_rand(&mut st) % 60 + 1) as usize;
+            let rows = (crate::core::test_rand(&mut st) % 30 + 3) as usize;
+            t.push_line(text.clone());
+            t.push_stream(&text);
+            let _ = t.frame_styled(rows, cols);
+            let _ = t.window(rows - 3, cols);
+            t.commit_stream();
+            if t.lines_total > 3500 {
+                t.clear_display();
+            }
         }
     }
 

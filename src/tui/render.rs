@@ -154,18 +154,13 @@ impl Tui {
         let want = height + self.scroll;
         let mut rev: Vec<WindowRow> = Vec::with_capacity(want);
         if !self.stream.is_empty() {
-            for l in wrap(&self.stream, width).iter().rev() {
+            // Only the open tail is rendered again each frame.
+            for l in markdown::render(&self.stream, width).iter().rev() {
                 if rev.len() >= want {
                     break;
                 }
                 rev.push(WindowRow {
-                    line: markdown::StyledLine {
-                        spans: vec![markdown::Span {
-                            link: None,
-                            style: Style::Assistant,
-                            text: l.clone(),
-                        }],
-                    },
+                    line: l.clone(),
                     origin: None,
                 });
             }

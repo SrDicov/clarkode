@@ -557,7 +557,7 @@ fn highlight_line(line: &str, lang: &Lang, in_block: &mut bool) -> Vec<Span> {
 const MAX_HIGHLIGHT_LINES: usize = 200;
 
 /// Word-wrap by display width (wide chars count 2).
-fn wrap_width(text: &str, width: usize) -> Vec<String> {
+pub(super) fn wrap_width(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut out = Vec::new();
     for raw in text.split('\n') {
@@ -994,6 +994,37 @@ mod tests {
             "{:?}",
             last.spans
         );
+    }
+
+    #[test]
+    fn wrap_respects_width_and_newlines() {
+        assert_eq!(wrap_width("hola mundo", 5), vec!["hola ", "mundo"]);
+        assert_eq!(wrap_width("a\nb", 10), vec!["a", "b"]);
+        assert_eq!(wrap_width("abcdefgh", 3), vec!["abc", "def", "gh"]);
+        for line in wrap_width("una línea bastante larga con palabras", 7) {
+            assert!(display_width(&line) <= 7, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn fuzz_wrap_respects_width() {
+        let mut st = 0xabcdef01_23456789;
+        for _ in 0..5000 {
+            let width = (crate::core::test_rand(&mut st) % 40 + 1) as usize;
+            let len = (crate::core::test_rand(&mut st) % 200) as usize;
+            let text: String = (0..len)
+                .map(|_| {
+                    char::from_u32((crate::core::test_rand(&mut st) % 0x10ffff) as u32)
+                        .unwrap_or('x')
+                })
+                .collect();
+            for line in wrap_width(&text, width) {
+                let w = display_width(&line);
+                // A single 2-column glyph cannot fit in 1 column.
+                let unavoidable = w == 2 && width == 1 && line.chars().count() == 1;
+                assert!(w <= width || unavoidable, "{line:?} > {width}");
+            }
+        }
     }
 
     #[test]
