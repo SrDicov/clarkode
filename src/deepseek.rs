@@ -15,6 +15,8 @@ pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
 pub const MODEL_FLASH: &str = "deepseek-flash";
 pub const MODEL_PRO: &str = "deepseek-v4-pro";
 pub const CHAT_PATH: &str = "/v1/chat/completions";
+/// Read buffer for the SSE stream.
+const SSE_BUF: usize = 8192;
 
 pub fn validate_model(model: &str) -> Result<()> {
     match model {
@@ -66,7 +68,7 @@ impl Effort {
 
 pub struct SseReader<R> {
     r: R,
-    buf: [u8; 8192],
+    buf: [u8; SSE_BUF],
     pos: usize,
     cap: usize,
     line: Vec<u8>,
@@ -92,7 +94,7 @@ impl<R: Read> SseReader<R> {
     pub fn new(r: R) -> Self {
         SseReader {
             r,
-            buf: [0; 8192],
+            buf: [0; SSE_BUF],
             pos: 0,
             cap: 0,
             line: Vec::new(),

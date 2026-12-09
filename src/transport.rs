@@ -152,6 +152,12 @@ pub fn write_head<W: Write>(
     )
 }
 
+/// Longest single header line and whole head we accept.
+#[cfg(feature = "tls")]
+const MAX_HEAD_LINE: usize = 8 * 1024;
+#[cfg(feature = "tls")]
+const MAX_HEAD: usize = 64 * 1024;
+
 #[cfg(feature = "tls")]
 fn read_line_capped<R: BufRead>(r: &mut R, out: &mut Vec<u8>, max: usize) -> io::Result<()> {
     let n = r.read_until(b'\n', out)?;
@@ -173,7 +179,7 @@ fn read_line_capped<R: BufRead>(r: &mut R, out: &mut Vec<u8>, max: usize) -> io:
 #[cfg(feature = "tls")]
 pub fn read_head<R: BufRead>(r: &mut R) -> io::Result<Head> {
     let mut line = Vec::new();
-    read_line_capped(r, &mut line, 8 * 1024)?;
+    read_line_capped(r, &mut line, MAX_HEAD_LINE)?;
     let text = String::from_utf8_lossy(&line);
     let mut parts = text.split_whitespace();
     let _version = parts.next();
@@ -191,9 +197,9 @@ pub fn read_head<R: BufRead>(r: &mut R) -> io::Result<Head> {
     let mut total = line.len();
     loop {
         line.clear();
-        read_line_capped(r, &mut line, 8 * 1024)?;
+        read_line_capped(r, &mut line, MAX_HEAD_LINE)?;
         total += line.len();
-        if total > 64 * 1024 {
+        if total > MAX_HEAD {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "http head too large",
