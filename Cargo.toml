@@ -1,6 +1,6 @@
 [package]
 name = "clarkode"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 description = "Minimal DeepSeek agent harness: one tool loop, bounded memory, no runtime"
 license = "MIT"

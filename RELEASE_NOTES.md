@@ -2,7 +2,7 @@
 
 ## v1.0.1
 
-Patch sobre `v1.0.0` (que queda intacto). Sin features de producto ni dependencias nuevas.
+Patch sobre `v1.0.0` (tag recreado antes de publicarse para que `--version` diga 1.0.1) (que queda intacto). Sin features de producto ni dependencias nuevas.
 
 - Test determinista de retry HTTP: fixture TCP que responde `429` + `Retry-After` y luego `200` SSE; verifica dos conexiones y que el turno termina bien.
 - `/compact`: el test de reescritura atómica ahora también verifica el replay exacto tras la compactación.
