@@ -12,6 +12,8 @@ use crate::transport;
 use crate::{Agent, AgentEvent};
 
 const MAX_DISPLAY_LINES: usize = 4000;
+
+const HELP: &str = "\n/help  /model <flash|pro>  /effort <none|low|high|max>  /status\n/undo  /compact  /clear  /exit\nateclas: Enter envía · Ctrl-C cancela · PgUp/PgDn scroll · ↑/↓ historial · Ctrl-U/W borra · Ctrl-D sale";
 const SCROLL_STEP: usize = 5;
 
 /// Original termios, shared with the panic hook: with `panic = "abort"` the
@@ -589,6 +591,53 @@ impl Drop for Terminal {
     }
 }
 
+fn run_command(cmd: &str, agent: &mut Agent, tui: &mut Tui) -> bool {
+    let mut parts = cmd.split_whitespace();
+    let name = parts.next().unwrap_or("");
+    let arg = parts.next();
+    let outcome = match name {
+        "help" => Ok(HELP.to_string()),
+        "model" => match arg {
+            Some(m) => crate::parse_model(m).and_then(|m| {
+                agent.set_model(&m)?;
+                Ok(format!("model: {m} (la caché del servidor es por modelo)"))
+            }),
+            None => Ok(format!("model: {}", agent.model())),
+        },
+        "effort" => match arg {
+            Some(e) => match crate::deepseek::Effort::parse(e) {
+                Some(e) => {
+                    agent.set_effort(e);
+                    Ok(format!("effort: {}", e.as_str()))
+                }
+                None => Err(Error::Config(format!(
+                    "bad effort {e}; use none|low|high|max"
+                ))),
+            },
+            None => Ok(format!("effort: {}", agent.effort().as_str())),
+        },
+        "status" => Ok(agent.status()),
+        "clear" => agent
+            .clear()
+            .map(|p| format!("sesión limpiada; log archivado en {p}")),
+        "compact" => agent.compact().map(|n| match n {
+            0 => "nada que compactar".to_string(),
+            n => format!("compactado: {n} mensajes antiguos eliminados"),
+        }),
+        "undo" => agent.undo().map(|n| match n {
+            0 => "nada que deshacer".to_string(),
+            n => format!("deshecho el último turno: {n} mensajes eliminados"),
+        }),
+        "exit" | "quit" => return true,
+        other => Ok(format!("comando desconocido /{other}; prueba /help")),
+    };
+    match outcome {
+        Ok(text) => tui.push_line(text),
+        Err(e) => tui.push_line(format!("· {e}")),
+    }
+    false
+}
+
 pub fn run(agent: &mut Agent) -> Result<()> {
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -618,6 +667,12 @@ pub fn run(agent: &mut Agent) -> Result<()> {
             Action::Submit => {
                 let prompt = tui.take_prompt();
                 tui.push_line(format!("› {prompt}"));
+                if let Some(cmd) = prompt.strip_prefix('/') {
+                    if run_command(cmd, agent, &mut tui) {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 tui.status = "generando…".into();
                 tui.draw(&mut term)?;
                 let mut last = Instant::now() - Duration::from_millis(20);

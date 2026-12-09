@@ -44,6 +44,8 @@ struct LogLine {
     seq: u32,
     kind: String,
     #[serde(default)]
+    keep_seq: Option<u32>,
+    #[serde(default)]
     role: Option<String>,
     #[serde(default)]
     wire: Option<String>,
@@ -55,8 +57,20 @@ struct LogLine {
     image_size: Option<u64>,
 }
 
-fn parse_log_line(line: &[u8]) -> Result<Option<StoredMessage>> {
+enum Replayed {
+    Msg(StoredMessage),
+    Compact(u32),
+    Undo(u32),
+}
+
+fn parse_log_line(line: &[u8]) -> Result<Option<Replayed>> {
     let l: LogLine = serde_json::from_slice(line)?;
+    if l.kind == "compact" {
+        return Ok(l.keep_seq.map(Replayed::Compact));
+    }
+    if l.kind == "undo" {
+        return Ok(l.keep_seq.map(Replayed::Undo));
+    }
     if l.kind != "msg" {
         return Ok(None);
     }
@@ -80,13 +94,13 @@ fn parse_log_line(line: &[u8]) -> Result<Option<StoredMessage>> {
             mime,
         }
     });
-    Ok(Some(StoredMessage {
+    Ok(Some(Replayed::Msg(StoredMessage {
         seq: l.seq,
         role,
         wire,
         reasoning,
         image,
-    }))
+    })))
 }
 
 /// Replay the log. A torn final line is discarded; corruption mid-file is an
@@ -111,12 +125,28 @@ pub fn replay(path: &Path) -> Result<Vec<StoredMessage>> {
             break; // torn write: the only line allowed to be incomplete
         }
         match parse_log_line(&line) {
-            Ok(Some(m)) => out.push(m),
+            Ok(Some(Replayed::Msg(m))) => out.push(m),
+            Ok(Some(Replayed::Compact(keep))) => out.retain(|m: &StoredMessage| m.seq >= keep),
+            Ok(Some(Replayed::Undo(drop_from))) => {
+                out.retain(|m: &StoredMessage| m.seq < drop_from)
+            }
             Ok(None) => {}
             Err(e) => return Err(Error::Session(format!("events.jsonl line {lineno}: {e}"))),
         }
     }
     Ok(out)
+}
+
+fn open_log(path: &Path) -> Result<File> {
+    let log = OpenOptions::new().create(true).append(true).open(path)?;
+    // One writer per session: two processes appending lines would corrupt the log.
+    if unsafe { libc::flock(log.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(Error::Session(format!(
+            "{} is locked by another process",
+            path.display()
+        )));
+    }
+    Ok(log)
 }
 
 impl Session {
@@ -131,17 +161,7 @@ impl Session {
         let log_path = dir.join("events.jsonl");
         let messages = replay(&log_path)?;
         let seq = messages.last().map(|m| m.seq + 1).unwrap_or(1);
-        let log = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)?;
-        // One writer per session: two processes appending lines would corrupt the log.
-        if unsafe { libc::flock(log.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(Error::Session(format!(
-                "{} is locked by another process",
-                log_path.display()
-            )));
-        }
+        let log = open_log(&log_path)?;
         let mut max_id = 0u64;
         let mut results_bytes = 0u64;
         for entry in std::fs::read_dir(&results)? {
@@ -211,6 +231,68 @@ impl Session {
         self.log.write_all(b"\n")?;
         self.messages.push(msg);
         Ok(self.seq - 1)
+    }
+
+    /// Archive the log and start an empty session (the lock moves to the new file).
+    pub fn clear(&mut self) -> Result<PathBuf> {
+        self.log.sync_data()?;
+        let log_path = self.dir.join("events.jsonl");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let archived = self.dir.join(format!("events.{stamp}.jsonl"));
+        std::fs::rename(&log_path, &archived)?;
+        self.log = open_log(&log_path)?;
+        self.messages.clear();
+        self.seq = 1;
+        self.history_bytes = 0;
+        Ok(archived)
+    }
+
+    /// Persistently drop messages older than `keep_seq` (turn-boundary compaction).
+    pub fn compact(&mut self, keep_seq: u32) -> Result<usize> {
+        let before = self.messages.len();
+        self.messages.retain(|m| m.seq >= keep_seq);
+        let dropped = before - self.messages.len();
+        if dropped == 0 {
+            return Ok(0);
+        }
+        self.history_bytes = self
+            .messages
+            .iter()
+            .map(|m| (m.wire.len() + m.reasoning.as_ref().map(|r| r.len()).unwrap_or(0)) as u64)
+            .sum();
+        let line = format!("{{\"seq\":0,\"kind\":\"compact\",\"keep_seq\":{keep_seq}}}\n");
+        self.log.write_all(line.as_bytes())?;
+        self.log.sync_data()?;
+        Ok(dropped)
+    }
+
+    /// Persistently drop the last user turn (user + assistant + tool results).
+    pub fn undo_last_turn(&mut self) -> Result<usize> {
+        let Some(start) = self.messages.iter().rposition(|m| m.role == Role::User) else {
+            return Ok(0);
+        };
+        let drop_from = self.messages[start].seq;
+        let before = self.messages.len();
+        self.messages.retain(|m| m.seq < drop_from);
+        let dropped = before - self.messages.len();
+        if dropped > 0 {
+            self.history_bytes = self
+                .messages
+                .iter()
+                .map(|m| (m.wire.len() + m.reasoning.as_ref().map(|r| r.len()).unwrap_or(0)) as u64)
+                .sum();
+            let line = format!("{{\"seq\":0,\"kind\":\"undo\",\"keep_seq\":{drop_from}}}\n");
+            self.log.write_all(line.as_bytes())?;
+            self.log.sync_data()?;
+        }
+        Ok(dropped)
+    }
+
+    pub fn history_bytes(&self) -> u64 {
+        self.history_bytes
     }
 
     /// Durability point: once per turn, not per message.
@@ -468,6 +550,57 @@ mod tests {
         }
         s.begin_user_turn();
         s.append(msg(Role::User, b"6789")).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn clear_archives_and_resets() {
+        let dir = tmpdir("clear");
+        let mut s = Session::open(&dir).unwrap();
+        s.append(msg(Role::User, b"uno")).unwrap();
+        let archived = s.clear().unwrap();
+        assert!(archived.exists());
+        assert!(s.messages.is_empty());
+        assert_eq!(s.seq, 1);
+        s.append(msg(Role::User, b"dos")).unwrap();
+        drop(s);
+        let s = Session::open(&dir).unwrap();
+        assert_eq!(s.messages.len(), 1, "only the post-clear session replays");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn compact_persists_across_replay() {
+        let dir = tmpdir("compact");
+        let mut s = Session::open(&dir).unwrap();
+        s.append(msg(Role::User, b"11111")).unwrap();
+        s.append(msg(Role::Assistant, b"22222")).unwrap();
+        s.append(msg(Role::User, b"33333")).unwrap();
+        let keep = s.messages.last().unwrap().seq;
+        assert_eq!(s.compact(keep).unwrap(), 2);
+        assert_eq!(s.messages.len(), 1);
+        assert_eq!(s.history_bytes(), 5);
+        drop(s);
+        let s = Session::open(&dir).unwrap();
+        assert_eq!(s.messages.len(), 1, "compaction survives replay");
+        assert_eq!(&*s.messages[0].wire, b"33333");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn undo_drops_last_turn_and_survives_replay() {
+        let dir = tmpdir("undo");
+        let mut s = Session::open(&dir).unwrap();
+        s.append(msg(Role::User, b"turno1")).unwrap();
+        s.append(msg(Role::Assistant, b"resp1")).unwrap();
+        s.append(msg(Role::User, b"turno2")).unwrap();
+        s.append(msg(Role::Assistant, b"resp2")).unwrap();
+        assert_eq!(s.undo_last_turn().unwrap(), 2);
+        assert_eq!(s.messages.len(), 2);
+        drop(s);
+        let s = Session::open(&dir).unwrap();
+        assert_eq!(s.messages.len(), 2);
+        assert_eq!(&*s.messages[0].wire, b"turno1");
         std::fs::remove_dir_all(&dir).ok();
     }
 

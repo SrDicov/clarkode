@@ -78,6 +78,7 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some("local") => local_mode(),
+        Some("doctor") => doctor_cmd(),
         Some("tui") => tui_cmd(&args[1..]),
         Some("ask") => ask_cmd(&args[1..]),
         None => repl(),
@@ -87,10 +88,14 @@ fn run() -> Result<()> {
     }
 }
 
-fn session_dir() -> PathBuf {
-    std::env::var_os("CLARKODE_SESSION")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(".clarkode"))
+fn session_dir(name: Option<&str>) -> PathBuf {
+    if let Some(dir) = std::env::var_os("CLARKODE_SESSION") {
+        return PathBuf::from(dir);
+    }
+    match name {
+        Some(n) => PathBuf::from(".clarkode").join("sessions").join(n),
+        None => PathBuf::from(".clarkode"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -98,7 +103,7 @@ fn session_dir() -> PathBuf {
 
 fn local_mode() -> Result<()> {
     transport::install()?;
-    let mut session = Session::open(&session_dir())?;
+    let mut session = Session::open(&session_dir(None))?;
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -140,6 +145,8 @@ struct AskArgs {
     effort: Effort,
     image: Option<PathBuf>,
     model: String,
+    session: Option<String>,
+    system_file: Option<PathBuf>,
 }
 
 #[cfg(feature = "tls")]
@@ -157,6 +164,8 @@ fn parse_model(s: &str) -> Result<String> {
 fn parse_ask(args: &[String]) -> Result<AskArgs> {
     let mut effort = Effort::High;
     let mut image = None;
+    let mut session = None;
+    let mut system_file = None;
     let mut model = std::env::var("DEEPSEEK_MODEL").unwrap_or_else(|_| MODEL_FLASH.to_string());
     let mut words = Vec::new();
     let mut i = 0;
@@ -170,6 +179,21 @@ fn parse_ask(args: &[String]) -> Result<AskArgs> {
                 effort = Effort::parse(v).ok_or_else(|| {
                     Error::Config(format!("bad effort {v}; use none|low|high|max"))
                 })?;
+            }
+            "--session" => {
+                i += 1;
+                session = Some(
+                    args.get(i)
+                        .ok_or_else(|| Error::Config("--session needs a name".into()))?
+                        .clone(),
+                );
+            }
+            "--system-file" => {
+                i += 1;
+                system_file =
+                    Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                        Error::Config("--system-file needs a path".into())
+                    })?));
             }
             "--image" => {
                 i += 1;
@@ -200,6 +224,8 @@ fn parse_ask(args: &[String]) -> Result<AskArgs> {
         effort,
         image,
         model,
+        session,
+        system_file,
     })
 }
 
@@ -303,11 +329,17 @@ struct Agent {
     effort: Effort,
     base: BaseUrl,
     api_key: String,
+    last_usage: Option<core::Usage>,
 }
 
 #[cfg(feature = "tls")]
 impl Agent {
-    fn new(model: String, effort: Effort) -> Result<Agent> {
+    fn new(
+        model: String,
+        effort: Effort,
+        session: &Path,
+        system_file: Option<&Path>,
+    ) -> Result<Agent> {
         deepseek::validate_model(&model)?;
         let api_key = std::env::var("DEEPSEEK_API_KEY")
             .map_err(|_| Error::Config("DEEPSEEK_API_KEY is not set".into()))?;
@@ -315,10 +347,25 @@ impl Agent {
             &std::env::var("DEEPSEEK_BASE_URL")
                 .unwrap_or_else(|_| deepseek::DEFAULT_BASE_URL.into()),
         )?;
-        let session = Session::open(&session_dir())?;
+        let session = Session::open(session)?;
+        let mut system = SYSTEM_PROMPT.to_string();
+        let extra = match system_file {
+            Some(p) => Some(std::fs::read_to_string(p)?),
+            None => std::fs::read_to_string("AGENTS.md").ok(),
+        };
+        if let Some(extra) = extra {
+            if extra.len() > 64 * 1024 {
+                return Err(Error::Cap {
+                    what: "system file",
+                    limit: 64 * 1024,
+                });
+            }
+            system.push_str("\n\n");
+            system.push_str(&extra);
+        }
         let mut sys = Vec::new();
         sys.extend_from_slice(br#"{"role":"system","content":"#);
-        core::json_escape_into(SYSTEM_PROMPT, &mut sys);
+        core::json_escape_into(&system, &mut sys);
         sys.push(b'}');
         Ok(Agent {
             session,
@@ -327,6 +374,7 @@ impl Agent {
             effort,
             base,
             api_key,
+            last_usage: None,
         })
     }
 
@@ -336,6 +384,59 @@ impl Agent {
 
     fn effort(&self) -> Effort {
         self.effort
+    }
+
+    fn set_model(&mut self, model: &str) -> Result<()> {
+        deepseek::validate_model(model)?;
+        if !deepseek::supports_vision(model)
+            && self.session.messages.iter().any(|m| m.image.is_some())
+        {
+            return Err(Error::Config(format!(
+                "{model} does not support images already in this session"
+            )));
+        }
+        self.model = model.to_string();
+        Ok(())
+    }
+
+    fn set_effort(&mut self, effort: Effort) {
+        self.effort = effort;
+    }
+
+    fn clear(&mut self) -> Result<String> {
+        let archived = self.session.clear()?;
+        Ok(archived.display().to_string())
+    }
+
+    fn compact(&mut self) -> Result<usize> {
+        let Some(keep) = self
+            .session
+            .messages
+            .iter()
+            .rposition(|m| m.role == Role::User)
+            .map(|i| self.session.messages[i].seq)
+        else {
+            return Ok(0);
+        };
+        self.session.compact(keep)
+    }
+
+    fn undo(&mut self) -> Result<usize> {
+        self.session.undo_last_turn()
+    }
+
+    fn status(&self) -> String {
+        let usage = self.last_usage.unwrap_or_default();
+        format!(
+            "model {} · effort {} · {} msgs · {:.1} KiB historia · último turno: prompt {} (cache {}/{})",
+            self.model,
+            self.effort.as_str(),
+            self.session.messages.len(),
+            self.session.history_bytes() as f64 / 1024.0,
+            usage.prompt_tokens,
+            usage.cache_hit,
+            usage.cache_hit + usage.cache_miss
+        )
     }
 
     fn user_turn(
@@ -350,6 +451,7 @@ impl Agent {
         self.session.append(msg)?;
         loop {
             let (wire, calls, usage) = self.request(sink)?;
+            self.last_usage = Some(usage);
             sink(AgentEvent::Usage(usage));
             self.session.append(StoredMessage {
                 seq: 0,
@@ -585,6 +687,35 @@ fn retry_or_fatal(e: std::io::Error) -> Result<Sent> {
 }
 
 #[cfg(feature = "tls")]
+fn doctor_cmd() -> Result<()> {
+    transport::install()?;
+    let model = std::env::var("DEEPSEEK_MODEL").unwrap_or_else(|_| MODEL_FLASH.to_string());
+    deepseek::validate_model(&model)?;
+    let base = parse_base_url(
+        &std::env::var("DEEPSEEK_BASE_URL").unwrap_or_else(|_| deepseek::DEFAULT_BASE_URL.into()),
+    )?;
+    let key = std::env::var_os("DEEPSEEK_API_KEY").is_some();
+    let started = Instant::now();
+    let stream =
+        transport::TlsStream::connect(&base.host, base.port, CONNECT_TIMEOUT, IDLE_TIMEOUT)?;
+    let elapsed = started.elapsed();
+    drop(stream);
+    println!("model: {model}");
+    println!("base: https://{}:{}{}", base.host, base.port, base.path);
+    println!("session: {}", session_dir(None).display());
+    println!("api key: {}", if key { "present" } else { "MISSING" });
+    println!("tls: ok, handshake completo en {elapsed:?}");
+    Ok(())
+}
+
+#[cfg(not(feature = "tls"))]
+fn doctor_cmd() -> Result<()> {
+    Err(Error::Config(
+        "this build is local-only (no tls); use: clarkode local".into(),
+    ))
+}
+
+#[cfg(feature = "tls")]
 fn cli_sink() -> impl FnMut(AgentEvent<'_>) {
     |ev| match ev {
         AgentEvent::Content(s) => {
@@ -608,6 +739,8 @@ fn cli_sink() -> impl FnMut(AgentEvent<'_>) {
 fn tui_cmd(args: &[String]) -> Result<()> {
     let mut model = std::env::var("DEEPSEEK_MODEL").unwrap_or_else(|_| MODEL_FLASH.to_string());
     let mut effort = Effort::High;
+    let mut session: Option<String> = None;
+    let mut system_file: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -627,12 +760,32 @@ fn tui_cmd(args: &[String]) -> Result<()> {
                     Error::Config(format!("bad effort {v}; use none|low|high|max"))
                 })?;
             }
+            "--session" => {
+                i += 1;
+                session = Some(
+                    args.get(i)
+                        .ok_or_else(|| Error::Config("--session needs a name".into()))?
+                        .clone(),
+                );
+            }
+            "--system-file" => {
+                i += 1;
+                system_file =
+                    Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                        Error::Config("--system-file needs a path".into())
+                    })?));
+            }
             other => return Err(Error::Config(format!("unknown tui option {other}"))),
         }
         i += 1;
     }
     transport::install()?;
-    let mut agent = Agent::new(model, effort)?;
+    let mut agent = Agent::new(
+        model,
+        effort,
+        &session_dir(session.as_deref()),
+        system_file.as_deref(),
+    )?;
     tui::run(&mut agent)
 }
 
@@ -640,7 +793,12 @@ fn tui_cmd(args: &[String]) -> Result<()> {
 fn ask_cmd(args: &[String]) -> Result<()> {
     let a = parse_ask(args)?;
     transport::install()?;
-    let mut agent = Agent::new(a.model, a.effort)?;
+    let mut agent = Agent::new(
+        a.model,
+        a.effort,
+        &session_dir(a.session.as_deref()),
+        a.system_file.as_deref(),
+    )?;
     let mut sink = cli_sink();
     agent.user_turn(&a.prompt, a.image.as_deref(), &mut sink)
 }
@@ -649,7 +807,7 @@ fn ask_cmd(args: &[String]) -> Result<()> {
 fn repl() -> Result<()> {
     transport::install()?;
     let model = std::env::var("DEEPSEEK_MODEL").unwrap_or_else(|_| MODEL_FLASH.to_string());
-    let mut agent = Agent::new(model, Effort::High)?;
+    let mut agent = Agent::new(model, Effort::High, &session_dir(None), None)?;
     let mut sink = cli_sink();
     let stdin = std::io::stdin();
     let mut line = String::new();
