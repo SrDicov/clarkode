@@ -829,7 +829,7 @@ mod tests {
             "POST",
             "127.0.0.1",
             "/otro/proveedor",
-            Some("k"),
+            Some("Bearer k"),
             Some(0),
         )
         .unwrap();

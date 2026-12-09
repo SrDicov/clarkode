@@ -149,7 +149,7 @@ pub fn write_head<W: Write>(
     method: &str,
     host: &str,
     path: &str,
-    api_key: Option<&str>,
+    auth: Option<&str>,
     body_len: Option<u64>,
 ) -> io::Result<()> {
     write!(
@@ -160,8 +160,8 @@ pub fn write_head<W: Write>(
          Accept: text/event-stream\r\n\
          Accept-Encoding: identity\r\n"
     )?;
-    if let Some(key) = api_key {
-        write!(w, "Authorization: Bearer {key}\r\n")?;
+    if let Some(auth) = auth {
+        write!(w, "Authorization: {auth}\r\n")?;
     }
     if let Some(len) = body_len {
         write!(
@@ -421,6 +421,11 @@ mod tls {
     }
 
     impl TlsStream {
+        /// Change the read/write wait budget (used by the WebSocket heartbeat).
+        pub fn set_timeout(&mut self, timeout: Duration) {
+            self.timeout = timeout;
+        }
+
         /// TCP connect (10 s), then the TLS handshake under `idle` timeouts.
         pub fn connect(
             host: &str,

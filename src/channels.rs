@@ -4,7 +4,7 @@
 //! `main.rs` only knows `Channel`, so a new platform is a new module plus one
 //! registry entry, with no change to the loop.
 
-use std::io::{BufReader, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -29,11 +29,12 @@ pub trait Channel {
 }
 
 /// Platforms this build can open, by config name. One match arm per adapter.
-pub const NAMES: &[&str] = &["telegram"];
+pub const NAMES: &[&str] = &["telegram", "discord"];
 
 pub fn open(name: &str) -> Result<Box<dyn Channel>> {
     match name {
         "telegram" => Ok(Box::new(Telegram::from_env()?)),
+        "discord" => Ok(Box::new(Discord::from_env()?)),
         other => Err(Error::Config(format!(
             "unknown channel {other}; this build knows: {}",
             NAMES.join(", ")
@@ -51,6 +52,7 @@ fn http_request(
     api: &UrlParts,
     method: &str,
     path: &str,
+    auth: Option<&str>,
     body: Option<&[u8]>,
 ) -> Result<(u16, Vec<u8>)> {
     let mut conn = crate::connect_any(&api.host, api.port, api.tls, IO_TIMEOUT)?;
@@ -59,7 +61,7 @@ fn http_request(
         method,
         &api.host,
         path,
-        None,
+        auth,
         body.map(|b| b.len() as u64),
     )?;
     if let Some(b) = body {
@@ -89,13 +91,12 @@ pub enum Allowed {
 }
 
 impl Allowed {
-    fn parse(v: Option<&str>) -> Result<Allowed> {
+    fn parse(v: Option<&str>, var: &str) -> Result<Allowed> {
         match v.map(str::trim) {
             Some("*") => Ok(Allowed::Anyone),
-            None | Some("") => Err(Error::Config(
-                "TELEGRAM_ALLOWED_USERS is required: comma-separated user ids, or * for anyone"
-                    .into(),
-            )),
+            None | Some("") => Err(Error::Config(format!(
+                "{var} is required: comma-separated user ids, or * for anyone"
+            ))),
             Some(list) => {
                 let users = list
                     .split(',')
@@ -178,7 +179,10 @@ impl Telegram {
         )?;
         let token = std::env::var("TELEGRAM_BOT_TOKEN")
             .map_err(|_| Error::Config("TELEGRAM_BOT_TOKEN is not set".into()))?;
-        let allowed = Allowed::parse(std::env::var("TELEGRAM_ALLOWED_USERS").ok().as_deref())?;
+        let allowed = Allowed::parse(
+            std::env::var("TELEGRAM_ALLOWED_USERS").ok().as_deref(),
+            "TELEGRAM_ALLOWED_USERS",
+        )?;
         let poll_timeout_s = std::env::var("TELEGRAM_POLL_TIMEOUT_S")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -247,7 +251,7 @@ impl Channel for Telegram {
             self.offset,
             self.poll_timeout_s
         );
-        let (status, body) = http_request(&self.api, "GET", &path, None)?;
+        let (status, body) = http_request(&self.api, "GET", &path, None, None)?;
         if status != 200 {
             return Err(Error::Http {
                 status,
@@ -264,6 +268,7 @@ impl Channel for Telegram {
                 &self.api,
                 "POST",
                 &self.path("sendMessage"),
+                None,
                 Some(body.as_bytes()),
             )?;
             if status != 200 {
@@ -277,20 +282,389 @@ impl Channel for Telegram {
     }
 }
 
+// ---------------------------------------------------------------------------
+// WebSocket (RFC 6455, client side): only what the Discord gateway needs
+
+/// Cap for one WebSocket frame.
+const MAX_WS_FRAME: usize = 1 << 20;
+/// Idle budget while waiting for a frame: it is also the heartbeat tick.
+const WS_TICK: Duration = Duration::from_secs(1);
+
+fn random_bytes(buf: &mut [u8]) -> Result<()> {
+    use std::io::Read as _;
+    std::fs::File::open("/dev/urandom")?.read_exact(buf)?;
+    Ok(())
+}
+
+fn is_wait(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
+/// Encode one client frame (client frames must be masked).
+fn ws_encode(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 14);
+    out.push(0x80 | opcode);
+    let len = payload.len();
+    if len < 126 {
+        out.push(0x80 | len as u8);
+    } else if len <= u16::MAX as usize {
+        out.push(0x80 | 126);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        out.push(0x80 | 127);
+        out.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    out.extend_from_slice(&mask);
+    out.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+    out
+}
+
+/// Decode one frame. Server frames are unmasked; masking is tolerated.
+fn ws_decode(r: &mut impl std::io::Read) -> Result<Option<(u8, Vec<u8>)>> {
+    let mut h = [0u8; 2];
+    if r.read(&mut h[..1])? == 0 {
+        return Ok(None);
+    }
+    r.read_exact(&mut h[1..])?;
+    let opcode = h[0] & 0x0f;
+    let masked = h[1] & 0x80 != 0;
+    let len = match h[1] & 0x7f {
+        126 => {
+            let mut b = [0u8; 2];
+            r.read_exact(&mut b)?;
+            u16::from_be_bytes(b) as usize
+        }
+        127 => {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b)?;
+            u64::from_be_bytes(b) as usize
+        }
+        n => n as usize,
+    };
+    if len > MAX_WS_FRAME {
+        return Err(Error::Cap {
+            what: "websocket frame",
+            limit: MAX_WS_FRAME,
+        });
+    }
+    let mask = if masked {
+        let mut m = [0u8; 4];
+        r.read_exact(&mut m)?;
+        Some(m)
+    } else {
+        None
+    };
+    let mut payload = vec![0u8; len];
+    r.read_exact(&mut payload)?;
+    if let Some(m) = mask {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= m[i % 4];
+        }
+    }
+    Ok(Some((opcode, payload)))
+}
+
+/// WebSocket client over one connected stream.
+struct Ws {
+    r: BufReader<crate::Conn>,
+}
+
+impl Ws {
+    /// HTTP Upgrade. The 101 is not verified further: the host was chosen
+    /// here and authenticated by TLS when the scheme is https.
+    fn handshake(mut conn: crate::Conn, host: &str, path: &str) -> Result<Ws> {
+        let mut key = [0u8; 16];
+        random_bytes(&mut key)?;
+        let mut b64 = Vec::new();
+        crate::deepseek::base64_encode_into(&key, &mut b64);
+        let key = String::from_utf8_lossy(&b64);
+        write!(
+            conn,
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        )?;
+        conn.flush()?;
+        let mut r = BufReader::new(conn);
+        let head = transport::read_head(&mut r)?;
+        if head.status != 101 {
+            return Err(Error::Http {
+                status: head.status,
+                body: String::new(),
+            });
+        }
+        Ok(Ws { r })
+    }
+
+    fn set_timeout(&mut self, t: Duration) -> Result<()> {
+        self.r.get_mut().set_read_timeout(t)?;
+        Ok(())
+    }
+
+    fn write(&mut self, opcode: u8, payload: &[u8]) -> Result<()> {
+        let mut mask = [0u8; 4];
+        random_bytes(&mut mask)?;
+        let frame = ws_encode(opcode, payload, mask);
+        self.r.get_mut().write_all(&frame)?;
+        self.r.get_mut().flush()?;
+        Ok(())
+    }
+
+    /// Next text message. `beat` runs whenever the socket stays idle for a
+    /// tick, so the heartbeat is sent even between messages.
+    fn next_text(&mut self, beat: &mut dyn FnMut(&mut Ws) -> Result<()>) -> Result<Option<String>> {
+        loop {
+            self.set_timeout(WS_TICK)?;
+            match self.r.fill_buf() {
+                Ok([]) => return Ok(None),
+                Ok(_) => {}
+                Err(e) if is_wait(&e) => {
+                    beat(self)?;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+            self.set_timeout(IO_TIMEOUT)?;
+            let Some((opcode, payload)) = ws_decode(&mut self.r)? else {
+                return Ok(None);
+            };
+            match opcode {
+                0x1 => return Ok(Some(String::from_utf8_lossy(&payload).into_owned())),
+                0x9 => self.write(0xA, &payload)?, // ping -> pong
+                0x8 => return Ok(None),            // closed
+                _ => {}                            // binary/continuation: not needed
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Discord (official gateway + REST)
+
+const DISCORD_API_BASE: &str = "https://discord.com";
+const DISCORD_GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
+/// GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT
+const DISCORD_INTENTS: u32 = 1 | (1 << 9) | (1 << 12) | (1 << 15);
+
+pub struct Discord {
+    api: UrlParts,
+    gateway: UrlParts,
+    token: String,
+    allowed: Allowed,
+    ws: Option<Ws>,
+    heartbeat: Duration,
+    last_beat: std::time::Instant,
+    seq: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct GatewayEnvelope {
+    op: u8,
+    #[serde(default)]
+    d: serde_json::Value,
+    #[serde(default)]
+    s: Option<i64>,
+    #[serde(default)]
+    t: Option<String>,
+}
+
+impl Discord {
+    pub fn new(api: UrlParts, gateway: UrlParts, token: String, allowed: Allowed) -> Discord {
+        Discord {
+            api,
+            gateway,
+            token,
+            allowed,
+            ws: None,
+            heartbeat: Duration::from_secs(40),
+            last_beat: std::time::Instant::now(),
+            seq: None,
+        }
+    }
+
+    pub fn from_env() -> Result<Discord> {
+        let api = crate::parse_url(
+            &std::env::var("DISCORD_API_BASE").unwrap_or_else(|_| DISCORD_API_BASE.to_string()),
+        )?;
+        let gw = std::env::var("DISCORD_GATEWAY_URL")
+            .unwrap_or_else(|_| DISCORD_GATEWAY_URL.to_string())
+            .replacen("wss://", "https://", 1)
+            .replacen("ws://", "http://", 1);
+        let gateway = crate::parse_url(&gw)?;
+        let token = std::env::var("DISCORD_BOT_TOKEN")
+            .map_err(|_| Error::Config("DISCORD_BOT_TOKEN is not set".into()))?;
+        let allowed = Allowed::parse(
+            std::env::var("DISCORD_ALLOWED_USERS").ok().as_deref(),
+            "DISCORD_ALLOWED_USERS",
+        )?;
+        Ok(Discord::new(api, gateway, token, allowed))
+    }
+
+    fn connect(&mut self) -> Result<()> {
+        let conn = crate::connect_any(
+            &self.gateway.host,
+            self.gateway.port,
+            self.gateway.tls,
+            IO_TIMEOUT,
+        )?;
+        let path = if self.gateway.prefix.is_empty() {
+            "/?v=10&encoding=json".to_string()
+        } else {
+            self.gateway.prefix.clone()
+        };
+        let mut ws = Ws::handshake(conn, &self.gateway.host, &path)?;
+        // HELLO carries the heartbeat interval.
+        loop {
+            let text = ws.next_text(&mut |w| w.write(0x1, br#"{"op":1,"d":null}"#))?;
+            let Some(text) = text else {
+                return Err(Error::Protocol("gateway closed before hello".into()));
+            };
+            let env: GatewayEnvelope = serde_json::from_str(&text)?;
+            if env.op == 10 {
+                let ms = env.d["heartbeat_interval"].as_u64().unwrap_or(40_000);
+                self.heartbeat = Duration::from_millis(ms.max(100));
+                break;
+            }
+        }
+        let identify = serde_json::json!({
+            "op": 2,
+            "d": {
+                "token": self.token,
+                "intents": DISCORD_INTENTS,
+                "properties": {"os": "linux", "browser": "clarkode", "device": "clarkode"}
+            }
+        });
+        ws.write(0x1, identify.to_string().as_bytes())?;
+        self.last_beat = std::time::Instant::now();
+        self.ws = Some(ws);
+        Ok(())
+    }
+
+    fn heartbeat(&mut self) -> Result<()> {
+        let d = self
+            .seq
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "null".into());
+        let frame = format!(r#"{{"op":1,"d":{d}}}"#);
+        self.ws
+            .as_mut()
+            .ok_or_else(|| Error::Protocol("no gateway".into()))?
+            .write(0x1, frame.as_bytes())?;
+        self.last_beat = std::time::Instant::now();
+        Ok(())
+    }
+}
+
+impl Channel for Discord {
+    fn poll(&mut self) -> Result<Vec<Inbound>> {
+        if self.ws.is_none() {
+            self.connect()?;
+        }
+        let mut out = Vec::new();
+        loop {
+            let since = self.last_beat;
+            let interval = self.heartbeat;
+            let seq = self.seq;
+            let mut beat = false;
+            let text = {
+                let ws = self
+                    .ws
+                    .as_mut()
+                    .ok_or_else(|| Error::Protocol("no gateway".into()))?;
+                ws.next_text(&mut |w| {
+                    if since.elapsed() >= interval {
+                        beat = true;
+                        let d = seq.map(|s| s.to_string()).unwrap_or_else(|| "null".into());
+                        w.write(0x1, format!(r#"{{"op":1,"d":{d}}}"#).as_bytes())?;
+                    }
+                    Ok(())
+                })?
+            };
+            if beat {
+                self.last_beat = std::time::Instant::now();
+            }
+            let Some(text) = text else {
+                self.ws = None;
+                return Ok(out);
+            };
+            let env: GatewayEnvelope = serde_json::from_str(&text)?;
+            if let Some(s) = env.s {
+                self.seq = Some(s);
+            }
+            match env.op {
+                0 if env.t.as_deref() == Some("MESSAGE_CREATE") => {
+                    let author = env.d["author"]["id"]
+                        .as_str()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0);
+                    let is_bot = env.d["author"]["bot"].as_bool().unwrap_or(false);
+                    let content = env.d["content"].as_str().unwrap_or("");
+                    let chat = env.d["channel_id"]
+                        .as_str()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0);
+                    if !is_bot && !content.is_empty() {
+                        if self.allowed.permits(author) {
+                            out.push(Inbound {
+                                chat,
+                                text: content.to_string(),
+                            });
+                        } else {
+                            eprintln!("clarkode: ignored message from user {author}");
+                        }
+                    }
+                }
+                7 => {
+                    // Reconnect requested; the next poll starts a fresh gateway.
+                    self.ws = None;
+                    return Ok(out);
+                }
+                9 => {
+                    self.ws = None;
+                    return Err(Error::Protocol("discord session invalid".into()));
+                }
+                11 => {}                // heartbeat ack
+                1 => self.heartbeat()?, // server asks for a beat now
+                _ => {}
+            }
+            if !out.is_empty() {
+                return Ok(out);
+            }
+        }
+    }
+
+    fn send(&mut self, chat: i64, text: &str) -> Result<()> {
+        let path = format!("{}/api/v10/channels/{chat}/messages", self.api.prefix);
+        let body = serde_json::json!({ "content": text }).to_string();
+        let auth = format!("Bot {}", self.token);
+        let (status, resp) =
+            http_request(&self.api, "POST", &path, Some(&auth), Some(body.as_bytes()))?;
+        if status != 200 && status != 201 {
+            return Err(Error::Http {
+                status,
+                body: String::from_utf8_lossy(&resp).into_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn allowed_list_is_strict() {
-        assert_eq!(Allowed::parse(Some("*")).unwrap(), Allowed::Anyone);
+        assert_eq!(Allowed::parse(Some("*"), "X").unwrap(), Allowed::Anyone);
         assert_eq!(
-            Allowed::parse(Some("1, 2")).unwrap(),
+            Allowed::parse(Some("1, 2"), "X").unwrap(),
             Allowed::Users(vec![1, 2])
         );
-        assert!(Allowed::parse(None).is_err(), "no allowlist, no bot");
-        assert!(Allowed::parse(Some("")).is_err());
-        assert!(Allowed::parse(Some("1,x")).is_err());
+        assert!(Allowed::parse(None, "X").is_err(), "no allowlist, no bot");
+        assert!(Allowed::parse(Some(""), "X").is_err());
+        assert!(Allowed::parse(Some("1,x"), "X").is_err());
         assert!(Allowed::Users(vec![7]).permits(7));
         assert!(!Allowed::Users(vec![7]).permits(8));
         assert!(Allowed::Anyone.permits(8));
@@ -373,12 +747,184 @@ mod tests {
     }
 
     #[test]
+    fn ws_frames_roundtrip_at_every_length() {
+        let mask = [1, 2, 3, 4];
+        for len in [0usize, 1, 125, 126, 65535, 65536] {
+            let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let frame = ws_encode(0x1, &payload, mask);
+            let mut r = std::io::Cursor::new(frame);
+            let (op, got) = ws_decode(&mut r).unwrap().unwrap();
+            assert_eq!(op, 1);
+            assert_eq!(got, payload, "len {len}");
+        }
+        // A masked frame decodes too; EOF is None.
+        let frame = ws_encode(0x9, b"ping", mask);
+        let mut r = std::io::Cursor::new(frame);
+        assert_eq!(ws_decode(&mut r).unwrap().unwrap(), (9, b"ping".to_vec()));
+        assert_eq!(
+            ws_decode(&mut std::io::Cursor::new(Vec::new())).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn ws_frame_size_is_capped() {
+        let mut raw = vec![0x81u8, 0x7f];
+        raw.extend_from_slice(&(MAX_WS_FRAME as u64 + 1).to_be_bytes());
+        match ws_decode(&mut std::io::Cursor::new(raw)) {
+            Err(Error::Cap {
+                what: "websocket frame",
+                ..
+            }) => {}
+            other => panic!("expected a cap, got {other:?}"),
+        }
+    }
+
+    /// Minimal server-side WebSocket: 101, unmasked frames, masked client reads.
+    fn ws_server_handshake(sock: &mut std::net::TcpStream) {
+        use std::io::Read as _;
+        let mut req = Vec::new();
+        let mut b = [0u8; 512];
+        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = sock.read(&mut b).unwrap();
+            req.extend_from_slice(&b[..n]);
+        }
+        let text = String::from_utf8_lossy(&req);
+        assert!(text.contains("Upgrade: websocket"), "{text}");
+        assert!(text.contains("Sec-WebSocket-Key: "), "{text}");
+        sock.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").unwrap();
+        sock.flush().unwrap();
+    }
+
+    fn ws_server_send(sock: &mut std::net::TcpStream, opcode: u8, payload: &[u8]) {
+        let mut out = vec![0x80 | opcode];
+        if payload.len() < 126 {
+            out.push(payload.len() as u8);
+        } else {
+            out.push(126);
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(payload);
+        sock.write_all(&out).unwrap();
+        sock.flush().unwrap();
+    }
+
+    #[test]
+    fn discord_gateway_receives_filters_and_heartbeats() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            ws_server_handshake(&mut sock);
+            ws_server_send(
+                &mut sock,
+                0x1,
+                br#"{"op":10,"d":{"heartbeat_interval":50}}"#,
+            );
+            // IDENTIFY must carry the token.
+            let (op, payload) = ws_decode(&mut sock).unwrap().unwrap();
+            assert_eq!(op, 0x1);
+            let identify: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(identify["op"], 2);
+            assert_eq!(identify["d"]["token"], "TOKEN");
+            // One allowed and one stranger message.
+            for (uid, text) in [("5", "hola"), ("9", "intruso")] {
+                let ev = format!(
+                    r#"{{"op":0,"s":7,"t":"MESSAGE_CREATE","d":{{"content":"{text}","channel_id":"44","author":{{"id":"{uid}","bot":false}}}}}}"#
+                );
+                ws_server_send(&mut sock, 0x1, ev.as_bytes());
+            }
+            // Idle client must beat within the interval.
+            let mut beat = false;
+            for _ in 0..6 {
+                match ws_decode(&mut sock) {
+                    Ok(Some((op, payload))) => {
+                        let v: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                        if op == 0x1 && v["op"] == 1 {
+                            beat = true;
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => break,
+                }
+            }
+            assert!(beat, "client sent no heartbeat while idle");
+            ws_server_send(&mut sock, 0x8, b"");
+        });
+        let api = crate::parse_url("http://127.0.0.1:1").unwrap();
+        let gateway = crate::parse_url(&format!("http://127.0.0.1:{}", addr.port())).unwrap();
+        let mut d = Discord::new(api, gateway, "TOKEN".into(), Allowed::Users(vec![5]));
+        let got = d.poll().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].chat, 44);
+        assert_eq!(got[0].text, "hola");
+        // Second poll blocks on the idle socket, beats, then sees the close.
+        let rest = d.poll().unwrap();
+        assert!(rest.is_empty());
+        assert!(d.ws.is_none(), "closed gateway is dropped for reconnect");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn discord_send_uses_bot_auth() {
+        use std::io::Read as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut b = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut b).unwrap();
+                req.extend_from_slice(&b[..n]);
+                let text = String::from_utf8_lossy(&req);
+                if let Some(i) = text.find("\r\n\r\n")
+                    && req.len()
+                        >= i + 4
+                            + text
+                                .split("Content-Length: ")
+                                .nth(1)
+                                .and_then(|r| r.split('\r').next())
+                                .and_then(|n| n.parse::<usize>().ok())
+                                .unwrap_or(0)
+                {
+                    break;
+                }
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+            sock.flush().unwrap();
+            String::from_utf8_lossy(&req).into_owned()
+        });
+        let api = crate::parse_url(&format!("http://127.0.0.1:{}", addr.port())).unwrap();
+        let gateway = crate::parse_url("http://127.0.0.1:1").unwrap();
+        let mut d = Discord::new(api, gateway, "TOKEN".into(), Allowed::Anyone);
+        d.send(44, "hola").unwrap();
+        let req = server.join().unwrap();
+        assert!(
+            req.starts_with("POST /api/v10/channels/44/messages "),
+            "{req}"
+        );
+        assert!(req.contains("Authorization: Bot TOKEN"), "{req}");
+        let body = req.split("\r\n\r\n").nth(1).unwrap();
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["content"], "hola");
+    }
+
+    #[test]
     fn registry_rejects_unknown_platforms() {
         match open("myspace") {
             Err(Error::Config(m)) => assert!(m.contains("telegram"), "{m}"),
             Err(e) => panic!("expected config error, got {e}"),
             Ok(_) => panic!("expected config error, got a channel"),
         }
-        assert_eq!(NAMES, ["telegram"]);
+        assert_eq!(NAMES, ["telegram", "discord"]);
     }
 }

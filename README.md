@@ -80,7 +80,7 @@ Ctrl-U/W borra, Ctrl-D sale. Ctrl-Z está deshabilitado dentro de la TUI.
 
 ```sh
 clarkode bot              # canal por defecto: telegram
-clarkode bot telegram     # lista explícita (CLARKODE_CHANNELS=telegram,discord)
+clarkode bot discord      # lista explícita (CLARKODE_CHANNELS=telegram,discord)
 ```
 
 Cada mensaje de un usuario permitido se ejecuta como un turno del agente y la
@@ -93,6 +93,20 @@ respuesta se envía de vuelta al chat. Variables de Telegram:
 | `TELEGRAM_API_BASE` | Default `https://api.telegram.org` (tests o proxy). |
 | `TELEGRAM_POLL_TIMEOUT_S` | Ventana de long polling, default 25. |
 
+Variables de Discord:
+
+| Variable | Efecto |
+|---|---|
+| `DISCORD_BOT_TOKEN` | Obligatoria (Developer Portal). |
+| `DISCORD_ALLOWED_USERS` | Obligatoria: ids de usuario separados por coma, o `*`. |
+| `DISCORD_API_BASE` | Default `https://discord.com` (REST). |
+| `DISCORD_GATEWAY_URL` | Default `wss://gateway.discord.gg/?v=10&encoding=json`. |
+
+Discord usa el gateway WebSocket oficial (implementado a mano sobre el
+transporte, sin dependencias) para recibir y la REST para enviar con
+`Authorization: Bot <token>`. `MESSAGE_CONTENT` es un intent privilegiado: hay
+que activarlo en el Developer Portal o los mensajes de guild llegan vacíos.
+
 **El allowlist es la frontera de seguridad**: un usuario permitido tiene el
 mismo acceso que el dueño del proceso, `bash` incluido. El modelo y el endpoint
 se configuran con las mismas variables que `ask` (`DEEPSEEK_*`).
@@ -102,9 +116,9 @@ plataforma y un registro (`NAMES` + un `match` en `open()`). Añadir otra
 plataforma es un módulo nuevo y una entrada en el registro; el bucle de
 `main.rs` no cambia.
 
-Cortes declarados: Discord (necesita el gateway WebSocket) y WhatsApp Cloud
-(necesita un servidor de webhooks HTTPS entrante) no están implementados; el
-registro y el trait ya los admiten. Adjuntos (voz, imágenes) tampoco: solo texto.
+Cortes declarados: WhatsApp Cloud (necesita un servidor de webhooks HTTPS
+entrante) no está implementado; el registro y el trait ya lo admiten. Adjuntos
+(voz, imágenes) tampoco: solo texto.
 
 ## Arquitectura
 

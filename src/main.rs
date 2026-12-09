@@ -481,6 +481,20 @@ impl std::io::Read for Conn {
 }
 
 #[cfg(feature = "tls")]
+impl Conn {
+    /// Adjust the read timeout (WebSocket heartbeats need a short one).
+    pub fn set_read_timeout(&mut self, timeout: Duration) -> std::io::Result<()> {
+        match self {
+            Conn::Plain(s) => s.set_read_timeout(Some(timeout)),
+            Conn::Tls(s) => {
+                s.set_timeout(timeout);
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(feature = "tls")]
 impl std::io::Write for Conn {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
@@ -1012,12 +1026,13 @@ fn exchange<S: std::io::Read + std::io::Write>(
     on_delta: &mut dyn FnMut(Delta<'_>),
 ) -> Result<Sent> {
     let mut stream = std::io::BufWriter::with_capacity(WRITE_BUF, stream);
+    let auth = format!("Bearer {api_key}");
     if let Err(e) = transport::write_head(
         &mut stream,
         "POST",
         &base.host,
         &base.path,
-        Some(api_key),
+        Some(&auth),
         Some(content_length),
     ) {
         return retry_or_fatal(e);
