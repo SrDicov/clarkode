@@ -574,6 +574,20 @@ impl Agent {
         Ok(format!("sesión: {label}"))
     }
 
+    fn rename_session(&mut self, old: &str, new: &str) -> Result<String> {
+        validate_session_name(old)?;
+        validate_session_name(new)?;
+        let from = named_session_dir(old);
+        let current = std::fs::canonicalize(&self.session.dir).ok();
+        if current.is_some() && current == std::fs::canonicalize(&from).ok() {
+            return Err(Error::Config(
+                "cannot rename the active session; switch with /session first".into(),
+            ));
+        }
+        crate::session::rename_session(&sessions_root(), old, new)?;
+        Ok(format!("sesión {old} renombrada a {new}"))
+    }
+
     fn new_session(&mut self, name: &str) -> Result<String> {
         validate_session_name(name)?;
         let target = named_session_dir(name);

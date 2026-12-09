@@ -194,6 +194,26 @@ pub fn lock_is_held(dir: &Path) -> bool {
     false
 }
 
+/// Rename a session directory under `root`. Refuses to touch a locked session
+/// or to overwrite an existing one.
+pub fn rename_session(root: &Path, old: &str, new: &str) -> Result<()> {
+    let from = root.join(old);
+    let to = root.join(new);
+    if !from.is_dir() {
+        return Err(Error::Session(format!("no such session {old}")));
+    }
+    if to.exists() {
+        return Err(Error::Session(format!("session {new} already exists")));
+    }
+    if lock_is_held(&from) {
+        return Err(Error::Session(format!(
+            "session {old} is locked by another process"
+        )));
+    }
+    std::fs::rename(&from, &to)?;
+    Ok(())
+}
+
 impl Session {
     pub fn open(dir: &Path) -> Result<Session> {
         Self::open_with_budget(dir, RESULTS_BUDGET)
@@ -622,6 +642,37 @@ mod tests {
         drop(first);
         assert!(Session::open(&dir).is_ok());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rename_session_moves_only_free_directories() {
+        let root = tmpdir("renameroot");
+        let dir = root.join("vieja");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("events.jsonl"), b"x").unwrap();
+
+        rename_session(&root, "vieja", "nueva").unwrap();
+        assert!(!dir.exists());
+        assert!(root.join("nueva").join("events.jsonl").exists());
+
+        std::fs::create_dir_all(root.join("otra")).unwrap();
+        match rename_session(&root, "nueva", "otra") {
+            Err(Error::Session(m)) => assert!(m.contains("already exists"), "{m}"),
+            other => panic!("expected collision error, got {other:?}"),
+        }
+        match rename_session(&root, "no-existe", "x") {
+            Err(Error::Session(m)) => assert!(m.contains("no such"), "{m}"),
+            other => panic!("expected missing error, got {other:?}"),
+        }
+
+        let held = Session::open(&root.join("nueva")).unwrap();
+        match rename_session(&root, "nueva", "libre") {
+            Err(Error::Session(m)) => assert!(m.contains("locked"), "{m}"),
+            other => panic!("expected locked error, got {other:?}"),
+        }
+        drop(held);
+        rename_session(&root, "nueva", "libre").unwrap();
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

@@ -14,7 +14,7 @@ use crate::{Agent, AgentEvent};
 
 const MAX_DISPLAY_LINES: usize = 4000;
 
-const HELP: &str = "\n/help  /model <flash|pro>  /effort <none|low|high|max>  /status\n/plan [on|off|toggle]  /session [list|<nombre>|new <nombre>]\n/undo  /compact  /clear  /exit\natajos: Enter envía · Ctrl-C cancela · PgUp/PgDn scroll · ↑/↓ historial · Ctrl-U/W borra · Ctrl-D sale";
+const HELP: &str = "\n/help  /model <flash|pro>  /effort <none|low|high|max>  /status\n/plan [on|off|toggle]  /session [list|<nombre>|new <nombre>]  /rename <viejo> <nuevo>\n/undo  /compact  /clear  /exit\natajos: Enter envía · Ctrl-C cancela · PgUp/PgDn scroll · ↑/↓ historial · Ctrl-U/W borra · Ctrl-D sale";
 const SCROLL_STEP: usize = 5;
 /// Bare Esc vs the start of a sequence: how long we wait for more bytes.
 const ESC_WAIT: Duration = Duration::from_millis(20);
@@ -738,6 +738,7 @@ pub enum Command {
     Status,
     Plan(Option<String>),
     Session(Option<String>),
+    Rename(Option<String>),
     Undo,
     Compact,
     Clear,
@@ -767,6 +768,11 @@ pub fn parse_command(input: &str) -> Result<Command> {
         } else {
             Some(rest.to_string())
         }),
+        "rename" => Command::Rename(if rest.is_empty() {
+            None
+        } else {
+            Some(rest.to_string())
+        }),
         "undo" => Command::Undo,
         "compact" => Command::Compact,
         "clear" => Command::Clear,
@@ -791,6 +797,7 @@ pub trait CommandHost {
     fn session_list(&self) -> Result<String>;
     fn switch_session(&mut self, name: Option<&str>) -> Result<String>;
     fn new_session(&mut self, name: &str) -> Result<String>;
+    fn rename_session(&mut self, old: &str, new: &str) -> Result<String>;
     fn clear(&mut self) -> Result<String>;
     fn compact(&mut self) -> Result<usize>;
     fn undo(&mut self) -> Result<usize>;
@@ -826,6 +833,9 @@ impl CommandHost for Agent {
     }
     fn new_session(&mut self, name: &str) -> Result<String> {
         Agent::new_session(self, name)
+    }
+    fn rename_session(&mut self, old: &str, new: &str) -> Result<String> {
+        Agent::rename_session(self, old, new)
     }
     fn clear(&mut self) -> Result<String> {
         Agent::clear(self)
@@ -885,6 +895,13 @@ pub fn execute_command(
             Some(rest) if rest.starts_with("new ") => host.new_session(rest[4..].trim()),
             Some(name) => host.switch_session(Some(name)),
         },
+        Command::Rename(arg) => {
+            let mut it = arg.as_deref().unwrap_or("").split_whitespace();
+            match (it.next(), it.next(), it.next()) {
+                (Some(old), Some(new), None) => host.rename_session(old, new),
+                _ => Err(Error::Config("uso: /rename <viejo> <nuevo>".into())),
+            }
+        }
         Command::Clear => host
             .clear()
             .map(|p| format!("sesión limpiada; log archivado en {p}")),
@@ -1426,6 +1443,12 @@ mod tests {
         fn new_session(&mut self, name: &str) -> Result<String> {
             Ok(format!("sesión nueva: {name}"))
         }
+        fn rename_session(&mut self, old: &str, new: &str) -> Result<String> {
+            if old == "activa" {
+                return Err(Error::Config("cannot rename the active session".into()));
+            }
+            Ok(format!("sesión {old} renombrada a {new}"))
+        }
         fn clear(&mut self) -> Result<String> {
             self.cleared = true;
             Ok("archivado".into())
@@ -1475,6 +1498,11 @@ mod tests {
             parse_command("session new trabajo").unwrap(),
             Command::Session(Some("new trabajo".into()))
         );
+        assert_eq!(parse_command("rename").unwrap(), Command::Rename(None));
+        assert_eq!(
+            parse_command("rename vieja nueva").unwrap(),
+            Command::Rename(Some("vieja nueva".into()))
+        );
         assert_eq!(parse_command("undo").unwrap(), Command::Undo);
         assert_eq!(parse_command("compact").unwrap(), Command::Compact);
         assert_eq!(parse_command("clear").unwrap(), Command::Clear);
@@ -1523,6 +1551,13 @@ mod tests {
         assert!(out.contains("sesión: trabajo"), "{out}");
         let (_, out) = run_cmd("session new otro", &mut host);
         assert!(out.contains("sesión nueva: otro"), "{out}");
+
+        let (_, out) = run_cmd("rename vieja nueva", &mut host);
+        assert!(out.contains("renombrada a nueva"), "{out}");
+        let (_, out) = run_cmd("rename sola", &mut host);
+        assert!(out.contains("uso: /rename"), "{out}");
+        let (_, out) = run_cmd("rename activa x", &mut host);
+        assert!(out.contains("active session"), "{out}");
     }
 
     #[test]

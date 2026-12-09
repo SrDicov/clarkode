@@ -46,6 +46,7 @@ existe. `--system-file <ruta>` reemplaza esa lectura: nunca se cargan ambos.
 
 `/help`, `/model <flash|pro>`, `/effort <none|low|high|max>`, `/status`,
 `/plan [on|off|toggle]`, `/session [list|<nombre>|new <nombre>]`,
+`/rename <viejo> <nuevo>`,
 `/undo`, `/compact`, `/clear`, `/exit`.
 
 `/plan` es un modo de sesión de solo lectura: `bash`, `write_file` y
