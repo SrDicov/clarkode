@@ -170,6 +170,34 @@ pub struct Config {
     /// object on stdin per call. Project entries append to global ones.
     #[serde(default)]
     pub plugins: Vec<PluginCfg>,
+    /// MCP stdio servers. NEVER merged from the project config: a repo
+    /// must not be able to register servers into an agent. Only
+    /// `load_global_mcp_servers` may read this field.
+    #[serde(default, rename = "mcpServers")]
+    pub mcp_servers: BTreeMap<String, McpServerCfg>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct McpServerCfg {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+/// MCP servers from the global/user config only (never the project file).
+/// `CLARKODE_CONFIG` counts as the user's own file when set.
+pub fn load_global_mcp_servers() -> Result<BTreeMap<String, McpServerCfg>> {
+    if let Some(p) = std::env::var_os("CLARKODE_CONFIG") {
+        return Ok(read_config(&PathBuf::from(p))?
+            .unwrap_or_default()
+            .mcp_servers);
+    }
+    match global_path() {
+        Some(p) => Ok(read_config(&p)?.unwrap_or_default().mcp_servers),
+        None => Ok(BTreeMap::new()),
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -391,6 +419,20 @@ pub fn learn(fact: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_servers_parse_from_global_shape() {
+        let raw =
+            r#"{"mcpServers":{"demo":{"command":"/usr/bin/eco","args":["x"],"env":{"K":"V"}}}}"#;
+        let cfg: Config = serde_json::from_str(raw).unwrap();
+        let demo = cfg.mcp_servers.get("demo").expect("demo server");
+        assert_eq!(demo.command, "/usr/bin/eco");
+        assert_eq!(demo.args, ["x"]);
+        assert_eq!(demo.env.get("K").map(String::as_str), Some("V"));
+        // No mcpServers key: empty map, not an error.
+        let bare: Config = serde_json::from_str("{}").unwrap();
+        assert!(bare.mcp_servers.is_empty());
+    }
 
     #[test]
     fn glob_and_rules_match() {

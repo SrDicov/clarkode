@@ -48,14 +48,29 @@ pub struct PluginSpec {
     pub args: Vec<String>,
 }
 
-/// Extensions fixed at session open: skills index + plugin tools. Frozen so
-/// the canonical request prefix (system/tools) never mutates mid-session.
-#[derive(Clone, Debug, Default)]
+/// One tool from an MCP server, exposed under `exposed_name`.
+#[derive(Clone, Debug)]
+pub struct McpTool {
+    pub server: String,
+    pub remote_name: String,
+    pub exposed_name: String,
+    pub description: String,
+    pub parameters: String,
+}
+
+/// Extensions fixed at session open: skills index + plugin tools + MCP
+/// tools (metadata only; the live processes live in `Agent::mcp_servers`).
+/// Frozen so the canonical request prefix never mutates mid-session.
+#[derive(Debug, Default)]
 pub struct Ext {
     pub skills: Vec<Skill>,
     pub plugin_tools: Vec<PluginTool>,
     pub skipped_plugins: usize,
+    pub mcp_tools: Vec<McpTool>,
+    pub mcp_skipped: usize,
 }
+
+pub const BUILTIN_TOOL_NAMES: &[&str] = BUILTIN_TOOLS;
 
 const BUILTIN_TOOLS: &[&str] = &[
     "bash",
@@ -68,7 +83,7 @@ const BUILTIN_TOOLS: &[&str] = &[
     "skill",
 ];
 
-fn valid_tool_name(name: &str) -> bool {
+pub fn valid_tool_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name
@@ -376,7 +391,7 @@ pub fn discover_plugins(
 /// no plugin contributed (cache prefix unchanged), otherwise built-ins plus
 /// plugin tools in discovery order.
 pub fn tools_json_for(ext: &Ext) -> Vec<u8> {
-    if ext.plugin_tools.is_empty() {
+    if ext.plugin_tools.is_empty() && ext.mcp_tools.is_empty() {
         return TOOLS_JSON.to_vec();
     }
     let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(TOOLS_JSON) else {
@@ -385,14 +400,23 @@ pub fn tools_json_for(ext: &Ext) -> Vec<u8> {
     let Some(arr) = v.as_array_mut() else {
         return TOOLS_JSON.to_vec();
     };
-    for pt in &ext.plugin_tools {
-        let parameters: serde_json::Value = serde_json::from_str(&pt.parameters)
+    for (name, description, parameters) in ext
+        .mcp_tools
+        .iter()
+        .map(|t| (&t.exposed_name, &t.description, &t.parameters))
+        .chain(
+            ext.plugin_tools
+                .iter()
+                .map(|t| (&t.name, &t.description, &t.parameters)),
+        )
+    {
+        let parameters: serde_json::Value = serde_json::from_str(parameters)
             .unwrap_or_else(|_| serde_json::json!({"type": "object", "properties": {}}));
         arr.push(serde_json::json!({
             "type": "function",
             "function": {
-                "name": pt.name,
-                "description": pt.description,
+                "name": name,
+                "description": description,
                 "parameters": parameters,
             },
         }));
@@ -1018,6 +1042,12 @@ pub fn dispatch_ctx(
         "subagent" => run_subagent(session, args, ctx),
         "skill" => run_skill(session, args, ctx),
         other => {
+            if ctx
+                .and_then(|c| c.ext.mcp_tools.iter().find(|t| t.exposed_name == other))
+                .is_some()
+            {
+                return ToolRun::err(format!("error: mcp tool {other} requires the agent loop"));
+            }
             let pt = ctx.and_then(|c| c.ext.plugin_tools.iter().find(|t| t.name == other).cloned());
             match pt {
                 Some(pt) => run_plugin_tool(session, other, args, &pt),
@@ -1066,6 +1096,26 @@ mod tests {
         );
         // No plugins: the canonical bytes are the built-in ones, verbatim.
         assert_eq!(tools_json_for(&Ext::default()), TOOLS_JSON);
+        // MCP tools append after built-ins, before plugins.
+        let ext_mcp = Ext {
+            mcp_tools: vec![McpTool {
+                server: "demo".into(),
+                remote_name: "eco_hola".into(),
+                exposed_name: "eco_hola".into(),
+                description: "Eco".into(),
+                parameters: r#"{"type":"object","properties":{"texto":{"type":"string"}}}"#.into(),
+            }],
+            ..Ext::default()
+        };
+        let v: serde_json::Value = serde_json::from_slice(&tools_json_for(&ext_mcp)).unwrap();
+        let names: Vec<&str> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.last(), Some(&"eco_hola"), "{names:?}");
+        assert_eq!(names.len(), 9, "{names:?}");
     }
 
     #[test]

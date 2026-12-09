@@ -11,6 +11,8 @@ mod config;
 mod core;
 #[cfg(feature = "tls")]
 mod deepseek;
+#[cfg(feature = "tls")]
+mod mcp;
 #[cfg_attr(not(feature = "tls"), allow(dead_code))]
 mod session;
 #[cfg_attr(not(feature = "tls"), allow(dead_code))]
@@ -643,6 +645,7 @@ struct Agent {
     ext: tools::Ext,
     tools_json: Box<[u8]>,
     pre_tool_hooks: Vec<String>,
+    mcp_servers: Vec<mcp::McpServer>,
 }
 
 #[cfg(feature = "tls")]
@@ -694,7 +697,7 @@ impl Agent {
         // skills index rides the system prompt, plugin tools ride
         // tools_json. Neither mutates afterwards (cache prefix stability).
         let pre_tool_hooks = cfg.pre_tool_hooks();
-        let ext = {
+        let (ext, mcp_servers) = {
             let skills = tools::discover_skills_in(&tools::skill_roots());
             let specs: Vec<tools::PluginSpec> = cfg
                 .plugins
@@ -705,11 +708,30 @@ impl Agent {
                 })
                 .collect();
             let (plugin_tools, skipped) = tools::discover_plugins(&session.dir, &specs);
-            tools::Ext {
+            let mcp_specs: Vec<mcp::McpSpec> = config::load_global_mcp_servers()?
+                .into_iter()
+                .map(|(name, c)| mcp::McpSpec {
+                    name,
+                    command: c.command,
+                    args: c.args,
+                    env: c.env,
+                })
+                .collect();
+            let occupied: Vec<&str> = tools::BUILTIN_TOOL_NAMES
+                .iter()
+                .copied()
+                .chain(plugin_tools.iter().map(|t| t.name.as_str()))
+                .collect();
+            let (mcp_servers, mcp_tools, mcp_skipped) =
+                mcp::discover_mcp_servers(&mcp_specs, &occupied);
+            let ext = tools::Ext {
                 skills,
                 plugin_tools,
                 skipped_plugins: skipped,
-            }
+                mcp_tools,
+                mcp_skipped,
+            };
+            (ext, mcp_servers)
         };
         let tools_json: Box<[u8]> = tools::tools_json_for(&ext).into_boxed_slice();
         let mut system = SYSTEM_PROMPT.to_string();
@@ -772,6 +794,7 @@ impl Agent {
             ext,
             tools_json,
             pre_tool_hooks,
+            mcp_servers,
         })
     }
 
@@ -885,6 +908,21 @@ impl Agent {
                 .map(|t| t.name.as_str())
                 .collect();
             out.push_str(&format!("\n  plugin tools: {}", names.join(", ")));
+        }
+        if !self.ext.mcp_tools.is_empty() {
+            let names: Vec<&str> = self
+                .ext
+                .mcp_tools
+                .iter()
+                .map(|t| t.exposed_name.as_str())
+                .collect();
+            out.push_str(&format!("\n  mcp tools: {}", names.join(", ")));
+        }
+        if self.ext.mcp_skipped > 0 {
+            out.push_str(&format!(
+                "\n  mcp servers omitidos: {}",
+                self.ext.mcp_skipped
+            ));
         }
         if self.ext.skipped_plugins > 0 {
             out.push_str(&format!(
@@ -1121,7 +1159,7 @@ impl Agent {
         let pct = (self.metrics.cache_hit * 100)
             .checked_div(total)
             .unwrap_or(0);
-        format!(
+        let mut out = format!(
             "model {} · effort {} · plan {} · perfil {} · {} msgs · {:.1}/{:.1} KiB historia · cache sesión {}/{} ({pct}%) · último turno: prompt {} (cache {}/{})",
             self.model,
             self.effort.as_str(),
@@ -1135,7 +1173,74 @@ impl Agent {
             usage.prompt_tokens,
             usage.cache_hit,
             usage.cache_hit + usage.cache_miss
-        )
+        );
+        if !self.mcp_servers.is_empty() {
+            let live: Vec<&str> = self
+                .mcp_servers
+                .iter()
+                .map(|s| if s.dead() { "muerto" } else { "vivo" })
+                .collect();
+            out.push_str(&format!(
+                " · mcp {} servers ({} tools) [{}]",
+                self.mcp_servers.len(),
+                self.ext.mcp_tools.len(),
+                live.join("/")
+            ));
+        }
+        out
+    }
+
+    fn mcp_list(&self) -> String {
+        if self.mcp_servers.is_empty() {
+            return "mcp: sin servidores (config global: mcpServers)".into();
+        }
+        let mut out = String::new();
+        for srv in &self.mcp_servers {
+            let state = if srv.dead() { "muerto" } else { "vivo" };
+            out.push_str(&format!(
+                "\n- {} [{state}] {} tools",
+                srv.name(),
+                srv.tool_count()
+            ));
+            for t in self.ext.mcp_tools.iter().filter(|t| t.server == srv.name()) {
+                out.push_str(&format!("\n  - {} ({})", t.exposed_name, t.remote_name));
+            }
+        }
+        if self.ext.mcp_skipped > 0 {
+            out.push_str(&format!("\n  omitidos: {}", self.ext.mcp_skipped));
+        }
+        out
+    }
+
+    /// `/mcp reload`: reconnect from the global config, rebuild tools_json.
+    /// History keeps old wire bytes; new calls use the new tool set.
+    /// ponytail: this invalidates the cache prefix after the next request.
+    fn mcp_reload(&mut self) -> Result<String> {
+        self.mcp_servers.clear();
+        let specs: Vec<mcp::McpSpec> = config::load_global_mcp_servers()?
+            .into_iter()
+            .map(|(name, c)| mcp::McpSpec {
+                name,
+                command: c.command,
+                args: c.args,
+                env: c.env,
+            })
+            .collect();
+        let occupied: Vec<&str> = tools::BUILTIN_TOOL_NAMES
+            .iter()
+            .copied()
+            .chain(self.ext.plugin_tools.iter().map(|t| t.name.as_str()))
+            .collect();
+        let (servers, mcp_tools, skipped) = mcp::discover_mcp_servers(&specs, &occupied);
+        let n_tools = mcp_tools.len();
+        self.ext.mcp_tools = mcp_tools;
+        self.ext.mcp_skipped = skipped;
+        self.mcp_servers = servers;
+        self.tools_json = tools::tools_json_for(&self.ext).into_boxed_slice();
+        Ok(format!(
+            "mcp recargado: {} servidor(es), {n_tools} tools, {skipped} omitidos (la caché del servidor se invalida en el próximo turno)",
+            self.mcp_servers.len()
+        ))
     }
 
     fn user_turn(
@@ -1208,6 +1313,24 @@ impl Agent {
                         &call.arguments,
                     ) {
                         blocked
+                    } else if let Some(mt) = self
+                        .ext
+                        .mcp_tools
+                        .iter()
+                        .find(|t| t.exposed_name == *call.name)
+                        .cloned()
+                    {
+                        match mcp::call_tool(&mut self.mcp_servers, &mt, &call.arguments) {
+                            Ok((true, text)) => tools::ToolRun {
+                                ok: false,
+                                text: format!("error: mcp tool {}: {}", call.name, text),
+                            },
+                            Ok((false, text)) => tools::ToolRun { ok: true, text },
+                            Err(e) => tools::ToolRun {
+                                ok: false,
+                                text: format!("error: mcp tool {}: {e}", call.name),
+                            },
+                        }
                     } else if let Some(denied) =
                         self.permission_denied(&call.name, &call.arguments, sink)
                     {

@@ -105,6 +105,23 @@ se cuenta como omitido (`/permissions` lo muestra), nunca es fatal. Nombres
 que colisionan con built-ins se descartan. Cap: 16 tools/plugin, 120 s por
 llamada. Sin `dlopen` ni runtime embebido: proceso hijo como `subagent`.
 
+MCP stdio: servidores declarados en `mcpServers` **solo** en la config
+global (`~/.config/clarkode/config.json`); el fichero de proyecto no puede
+registrar servidores (se ignora siempre). Al abrir sesión se lanzan como
+procesos hijo persistentes y se fijan sus tools en `tools_json` (orden:
+built-ins, MCP, plugins). `/mcp list` muestra estado y tools; `/mcp reload`
+reconecta y reconstruye `tools_json` (invalida la caché del servidor en el
+próximo turno). Un servidor roto cuenta como omitido, nunca fatal.
+`CLARKODE_CONFIG` cuenta como config del usuario si está definido.
+
+```json
+{
+  "mcpServers": {
+    "demo": {"command": "./mi-servidor-mcp", "args": [], "env": {"K": "V"}}
+  }
+}
+```
+
 Hooks `pre_tool`: cada comando de `hooks.pre_tool` recibe
 `{"event":"pre_tool","tool":"...","arguments":{...}}` por stdin antes de
 permisos. `exit 0` permite, `exit 2` bloquea (su salida va al modelo como
@@ -284,7 +301,7 @@ Cada módulo tiene un contrato; se extiende implementándolo, no añadiendo capa
 | Corte | Razón | Coste de cerrarlo |
 |---|---|---|
 | aarch64 verificado | El target no está instalado y el gate no permite instalar toolchains. El código no tiene asm propio. | `rustup target add aarch64-unknown-linux-musl` + linker musl. |
-| MCP (Fase 3) | JSON-RPC stdio pendiente; hoy tools de plugin por proceso hijo + `subagent`. | Cliente MCP mínimo + servidor de eco de test. |
+| MCP (Fase 3) | Cliente stdio persistente: `initialize`, `tools/list` paginado y `tools/call` (JSON-RPC 2.0, 1 JSON/línea), `/mcp list|reload`, servidor de eco de test. | Solo stdio; sin HTTP/SSE (puente `mcp-remote` del propio MCP hace de cliente si hace falta). |
 | Cancelación con fixture determinista | Verificada en pty (turno cancelado, TUI usable, historial válido), no con servidor de fixtures. | Un fixture más con el caso cancelado. |
 | Medición en VPS de 128 MB | Requiere acceso al VPS. | Copiar el binario y `/usr/bin/time -v`. |
 | Smoke live en CI | Requiere `DEEPSEEK_API_KEY`; no se commitea una clave. | Variable de entorno en CI. |
@@ -294,7 +311,7 @@ Cada módulo tiene un contrato; se extiende implementándolo, no añadiendo capa
 
 ## Métricas medidas (x86_64-unknown-linux-musl, release)
 
-- Binario estático stripped: **1,96 MiB** (2.053.040 B Fase 2; objetivo <2,5 MiB de la spec TUI,
+- Binario estático stripped: **1,99 MiB** (2.094.000 B Fase 3; objetivo <2,5 MiB de la spec TUI,
   límite 5 MiB).
 - Cold start `--version`: **1 ms** (10 corridas).
 - VmHWM: **1.292 KiB** en TUI idle (pre-Fase 1); **1.988 KiB** en un turno live con TLS,

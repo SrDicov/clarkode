@@ -27,7 +27,7 @@ const MAX_DISPLAY_LINES: usize = 4000;
 /// Prompts kept for Up/Down; older ones are dropped.
 const MAX_HISTORY: usize = 1000;
 
-const HELP: &str = "\n/help  /model <flash|pro>  /effort <none|low|high|max>  /status\n/plan [on|off|toggle]  /session [list|<nombre>|new <nombre>|rm <nombre>]  /rename [<viejo>] <nuevo>  /models  /img <ruta>\n/init  /learn <texto>  /goal [texto|off]  /permissions\n/undo  /compact  /clear  /exit\natajos: Enter envía · Ctrl-C cancela · PgUp/PgDn scroll · ↑/↓ historial · Ctrl-U/W borra · Ctrl-D sale";
+const HELP: &str = "\n/help  /model <flash|pro>  /effort <none|low|high|max>  /status\n/plan [on|off|toggle]  /session [list|<nombre>|new <nombre>|rm <nombre>]  /rename [<viejo>] <nuevo>  /models  /img <ruta>\n/init  /learn <texto>  /goal [texto|off]  /permissions  /mcp [list|reload]\n/undo  /compact  /clear  /exit\natajos: Enter envía · Ctrl-C cancela · PgUp/PgDn scroll · ↑/↓ historial · Ctrl-U/W borra · Ctrl-D sale";
 const SCROLL_STEP: usize = 5;
 /// Bare Esc vs the start of a sequence: how long we wait for more bytes.
 const ESC_WAIT: Duration = Duration::from_millis(20);
@@ -882,6 +882,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("learn", "añade una nota a AGENTS.md"),
     ("goal", "objetivo: /goal [texto|off]"),
     ("permissions", "perfil y permisos vigentes"),
+    ("mcp", "servidores MCP: list|reload"),
     ("status", "estado de la sesión"),
     ("undo", "deshace el último turno"),
     ("compact", "compacta la historia"),
@@ -908,6 +909,7 @@ pub enum Command {
     Learn(Option<String>),
     Goal(Option<String>),
     Permissions,
+    Mcp(Option<String>),
 }
 
 /// Pure parser: no I/O, no agent. Input is the text after the leading '/'.
@@ -946,6 +948,11 @@ pub fn parse_command(input: &str) -> Result<Command> {
         }),
         "init" => Command::Init,
         "permissions" => Command::Permissions,
+        "mcp" => Command::Mcp(if rest.is_empty() {
+            None
+        } else {
+            Some(rest.to_string())
+        }),
         "learn" => Command::Learn(if rest.is_empty() {
             None
         } else {
@@ -992,6 +999,8 @@ pub trait CommandHost {
     fn goal_text(&self) -> String;
     fn set_goal(&mut self, goal: Option<&str>) -> Result<String>;
     fn permissions_report(&self) -> String;
+    fn mcp_list(&self) -> String;
+    fn mcp_reload(&mut self) -> Result<String>;
 }
 
 impl CommandHost for Agent {
@@ -1060,6 +1069,12 @@ impl CommandHost for Agent {
     }
     fn permissions_report(&self) -> String {
         Agent::permissions_report(self)
+    }
+    fn mcp_list(&self) -> String {
+        Agent::mcp_list(self)
+    }
+    fn mcp_reload(&mut self) -> Result<String> {
+        Agent::mcp_reload(self)
     }
 }
 
@@ -1139,6 +1154,13 @@ pub fn execute_command(
         }),
         Command::Init => host.init_project(),
         Command::Permissions => Ok(host.permissions_report()),
+        Command::Mcp(arg) => match arg.as_deref() {
+            None | Some("list") => Ok(host.mcp_list()),
+            Some("reload") => host.mcp_reload(),
+            Some(other) => Err(Error::Config(format!(
+                "uso: /mcp list|reload (recibido: {other})"
+            ))),
+        },
         Command::Learn(None) => Err(Error::Config("uso: /learn <texto>".into())),
         Command::Learn(Some(fact)) => host.learn(&fact),
         Command::Goal(None) => Ok(host.goal_text()),
@@ -1905,6 +1927,12 @@ mod tests {
         fn permissions_report(&self) -> String {
             "perfil: default\npermisos: (fake)".into()
         }
+        fn mcp_list(&self) -> String {
+            "mcp: sin servidores (fake)".into()
+        }
+        fn mcp_reload(&mut self) -> Result<String> {
+            Ok("mcp recargado (fake)".into())
+        }
     }
 
     fn run_cmd(input: &str, host: &mut Fake) -> (bool, String) {
@@ -1962,6 +1990,15 @@ mod tests {
             Command::Goal(Some("terminar Fase 1".into()))
         );
         assert_eq!(parse_command("permissions").unwrap(), Command::Permissions);
+        assert_eq!(parse_command("mcp").unwrap(), Command::Mcp(None));
+        assert_eq!(
+            parse_command("mcp list").unwrap(),
+            Command::Mcp(Some("list".into()))
+        );
+        assert_eq!(
+            parse_command("mcp reload").unwrap(),
+            Command::Mcp(Some("reload".into()))
+        );
         assert_eq!(parse_command("undo").unwrap(), Command::Undo);
         assert_eq!(parse_command("compact").unwrap(), Command::Compact);
         assert_eq!(parse_command("clear").unwrap(), Command::Clear);
@@ -2039,6 +2076,14 @@ mod tests {
         assert!(out.contains("goal: terminar Fase 1"), "{out}");
         let (_, out) = run_cmd("goal off", &mut host);
         assert!(out.contains("goal eliminado"), "{out}");
+        let (_, out) = run_cmd("mcp", &mut host);
+        assert!(out.contains("mcp:"), "{out}");
+        let (_, out) = run_cmd("mcp list", &mut host);
+        assert!(out.contains("sin servidores"), "{out}");
+        let (_, out) = run_cmd("mcp reload", &mut host);
+        assert!(out.contains("recargado"), "{out}");
+        let (_, out) = run_cmd("mcp foo", &mut host);
+        assert!(out.contains("/mcp"), "{out}");
     }
 
     #[test]
