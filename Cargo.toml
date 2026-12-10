@@ -17,7 +17,7 @@ default = ["tls"]
 tls = ["dep:rustls", "dep:webpki-roots"]
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
