@@ -23,6 +23,9 @@ mod tools;
 mod transport;
 #[cfg(feature = "tls")]
 mod tui;
+// Phase B WAL is additive this release (JSONL stays the live store).
+#[allow(dead_code)]
+mod wal;
 
 #[cfg(feature = "tls")]
 use std::io::BufReader;
@@ -128,6 +131,7 @@ fn run() -> Result<()> {
             println!("clarkode {VERSION}");
             Ok(())
         }
+        Some("migrate") => migrate_cmd(&args[1..]),
         Some("local") => local_mode(),
         Some("doctor") => doctor_cmd(&args[1..]),
         Some("models") => models_cmd(&args[1..]),
@@ -1682,6 +1686,51 @@ fn doctor_cmd(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn migrate_cmd(args: &[String]) -> Result<()> {
+    // clarkode migrate --from-jsonl [--session <dir>]
+    // ponytail: one session dir per invocation; loop over a sessions root
+    // only if operators ever migrate a whole archive at once.
+    let mut session: Option<PathBuf> = None;
+    let mut from_jsonl = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--from-jsonl" => from_jsonl = true,
+            "--session" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return Err(Error::Config("--session needs a directory".into()));
+                };
+                session = Some(PathBuf::from(v));
+            }
+            other => {
+                return Err(Error::Config(format!(
+                    "unexpected migrate argument {other}; use: clarkode migrate --from-jsonl [--session <dir>]"
+                )));
+            }
+        }
+        i += 1;
+    }
+    if !from_jsonl {
+        return Err(Error::Config("clarkode migrate needs --from-jsonl".into()));
+    }
+    let dir = session.unwrap_or_else(|| session_dir(None));
+    if crate::session::lock_is_held(&dir) {
+        return Err(Error::Session(format!(
+            "{} is locked by another process; close it before migrating",
+            dir.display()
+        )));
+    }
+    let n = wal::migrate_dir(&dir)?;
+    println!(
+        "migrated {n} records: {} -> {}",
+        dir.join(crate::session::LOG_FILE).display(),
+        dir.join(wal::WAL_FILE).display()
+    );
+    println!("events.jsonl untouched; replay of old sessions still works");
+    Ok(())
+}
+
 #[cfg(not(feature = "tls"))]
 fn doctor_cmd(_args: &[String]) -> Result<()> {
     Err(Error::Config(
@@ -2630,6 +2679,103 @@ mod tests {
             "the reasoning drop is the ONLY mutation of history"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn e2e_sse_loopback_100_turns_no_panic() {
+        // Phase C gate: 100 sequential SSE turns over loopback TCP through
+        // the real `exchange` path. No panics, no retry masquerading as done.
+        use std::io::Read as _;
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc;
+
+        const SSE: &str = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").unwrap());
+        let addr = listener.local_addr().unwrap();
+        let server = {
+            let listener = listener.clone();
+            std::thread::spawn(move || {
+                for _ in 0..100 {
+                    let (mut sock, _) = listener.accept().unwrap();
+                    // Drain the full request (headers + Content-Length body).
+                    let mut s = sock.try_clone().unwrap();
+                    let mut r = BufReader::new(&mut s);
+                    let mut len = 0usize;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        r.read_line(&mut line).unwrap();
+                        if line == "\r\n" || line == "\n" || line.is_empty() {
+                            break;
+                        }
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0u8; len];
+                    r.read_exact(&mut body).unwrap();
+                    drop(r);
+                    write!(
+                        sock,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{SSE}",
+                        SSE.len()
+                    )
+                    .unwrap();
+                    sock.flush().unwrap();
+                }
+            })
+        };
+        let system = br#"{"role":"system","content":"test"}"#;
+        let messages = vec![StoredMessage::simple(
+            0,
+            Role::User,
+            br#""content":"hola""#.to_vec().into_boxed_slice(),
+        )];
+        let base = BaseUrl {
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            path: deepseek::CHAT_PATH.into(),
+            tls: false,
+        };
+        for turn in 0..100 {
+            let sock = TcpStream::connect(addr).unwrap();
+            let len = deepseek::request_len(
+                system,
+                &messages,
+                tools::TOOLS_JSON,
+                MODEL_FLASH,
+                Effort::High,
+            );
+            match super::exchange(
+                sock,
+                &base,
+                "test-key",
+                system,
+                &messages,
+                tools::TOOLS_JSON,
+                MODEL_FLASH,
+                Some(Effort::High),
+                len,
+                &mut |_d: Delta<'_>| {},
+            )
+            .unwrap()
+            {
+                Sent::Done(wire, calls, _, _) => {
+                    assert!(calls.is_empty(), "turn {turn}: unexpected tool calls");
+                    assert!(
+                        String::from_utf8_lossy(&wire.body_json).contains("ok"),
+                        "turn {turn}: body={}",
+                        String::from_utf8_lossy(&wire.body_json)
+                    );
+                }
+                Sent::Retry { msg, .. } => panic!("turn {turn}: unexpected retry: {msg}"),
+            }
+        }
+        server.join().unwrap();
     }
 
     #[test]
