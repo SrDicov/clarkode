@@ -286,6 +286,18 @@ fn plan_denied(name: &str) -> bool {
     matches!(name, "bash" | "write_file" | "edit_file" | "subagent")
 }
 
+/// H-1: Plan must also block extension tools. MCP/plugin names are
+/// server-chosen (`fs__write_file`, …) so a builtin-name match misses
+/// them, and the MCP branch bypasses `permission_denied` entirely.
+/// Extensions have no provably-safe read-only subset, so Plan denies
+/// the whole extension surface (simpler and safer than a whitelist).
+#[cfg(feature = "tls")]
+fn plan_denied_ext(name: &str, ext: &tools::Ext) -> bool {
+    plan_denied(name)
+        || ext.mcp_tools.iter().any(|t| t.exposed_name == name)
+        || ext.plugin_tools.iter().any(|t| t.name == name)
+}
+
 #[cfg(feature = "tls")]
 fn parse_model(s: &str) -> Result<String> {
     const ALIASES: &[(&str, &str)] = &[("flash", MODEL_FLASH), ("pro", MODEL_PRO)];
@@ -630,6 +642,7 @@ struct Agent {
     effort: Effort,
     base: BaseUrl,
     base_url: String,
+    api_key_env: String,
     api_key: String,
     last_usage: Option<core::Usage>,
     metrics: core::Metrics,
@@ -677,10 +690,13 @@ impl Agent {
         let goal = cfg.goal.clone();
         let supports_vision = prof.supports_vision;
         let supports_effort = prof.supports_reasoning_effort.unwrap_or(true);
-        let api_key = {
-            let var = prof.api_key_env.as_deref().unwrap_or("DEEPSEEK_API_KEY");
-            std::env::var(var).map_err(|_| Error::Config(format!("{var} is not set")))?
-        };
+        let api_key_env = prof
+            .api_key_env
+            .as_deref()
+            .unwrap_or("DEEPSEEK_API_KEY")
+            .to_string();
+        let api_key = std::env::var(&api_key_env)
+            .map_err(|_| Error::Config(format!("{api_key_env} is not set")))?;
         let url = base_url
             .map(str::to_string)
             .or_else(|| prof.base_url.clone())
@@ -772,6 +788,7 @@ impl Agent {
             effort,
             base_url: url,
             base,
+            api_key_env,
             api_key,
             last_usage: None,
             metrics: core::Metrics {
@@ -1306,11 +1323,11 @@ impl Agent {
                     }
                 } else {
                     sink(AgentEvent::ToolStart(&call.name));
-                    let run = if self.plan_mode && plan_denied(&call.name) {
+                    let run = if self.plan_mode && plan_denied_ext(&call.name, &self.ext) {
                         tools::ToolRun {
                             ok: false,
-                            text: "error: plan mode is read-only: bash, write_file and \
-                                   edit_file and subagent are disabled; use read_file, list_dir or grep, or /plan off"
+                            text: "error: plan mode is read-only: bash, write_file, \
+                                   edit_file, subagent and extension (MCP/plugin) tools are disabled; use read_file, list_dir or grep, or /plan off"
                                 .into(),
                         }
                     } else if let Some(blocked) = tools::pre_tool_blocked(
@@ -1350,6 +1367,8 @@ impl Agent {
                             depth: self.depth,
                             yolo: self.yolo,
                             ext: &self.ext,
+                            api_key_env: &self.api_key_env,
+                            api_key: &self.api_key,
                         };
                         tools::dispatch_ctx(
                             &mut self.session,
@@ -2179,6 +2198,38 @@ mod tests {
         for name in ["read_file", "list_dir"] {
             assert!(!plan_denied(name), "{name} must stay available");
         }
+        // H-1: extension tools (MCP/plugin) are denied too, even when
+        // their exposed name hides the mutation behind a server prefix.
+        let ext = tools::Ext {
+            mcp_tools: vec![tools::McpTool {
+                server: "fs".into(),
+                remote_name: "write_file".into(),
+                exposed_name: "fs__write_file".into(),
+                description: String::new(),
+                parameters: "{}".into(),
+            }],
+            plugin_tools: vec![tools::PluginTool {
+                name: "deploy".into(),
+                description: String::new(),
+                parameters: "{}".into(),
+                command: "deploy".into(),
+                args: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        assert!(
+            plan_denied_ext("fs__write_file", &ext),
+            "MCP mutating tool must be blocked"
+        );
+        assert!(
+            plan_denied_ext("deploy", &ext),
+            "plugin tool must be blocked"
+        );
+        assert!(
+            !plan_denied_ext("read_file", &ext),
+            "builtin read must stay available"
+        );
+        assert!(!plan_denied_ext("unknown_tool", &ext));
     }
 
     #[cfg(feature = "tls")]

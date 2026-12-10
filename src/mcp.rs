@@ -85,6 +85,9 @@ impl McpServer {
 
     fn connect(spec: &McpSpec) -> std::result::Result<Self, String> {
         let mut cmd = Command::new(&spec.command);
+        // Parent secrets never reach MCP servers; explicit per-server env
+        // from the trusted global config still applies, secrets included.
+        crate::tools::scrub_env(&mut cmd);
         cmd.args(&spec.args)
             .envs(spec.env.iter())
             .stdin(Stdio::piped())
@@ -94,6 +97,10 @@ impl McpServer {
         unsafe {
             cmd.pre_exec(move || {
                 if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // SAFETY: constant-arg prctl; see tools::no_new_privs.
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())

@@ -20,6 +20,38 @@ pub struct ToolCtx<'a> {
     pub depth: u32,
     pub yolo: bool,
     pub ext: &'a Ext,
+    /// Name/value of the active profile's API key: the only secret a
+    /// subagent child (same binary) may inherit; scrubbed from all others.
+    pub api_key_env: &'a str,
+    pub api_key: &'a str,
+}
+
+/// True for env names that must never reach a child process (ironfd §5):
+/// provider keys, bot tokens and passwords ride the parent environment.
+pub(crate) fn is_secret_env(k: &std::ffi::OsStr) -> bool {
+    let s = k.to_string_lossy().to_ascii_uppercase();
+    s.contains("KEY") || s.contains("SECRET") || s.contains("TOKEN") || s.contains("PASSWORD")
+}
+
+/// Rebuild the child's environment without secrets. Callers re-add exactly
+/// what that specific child is trusted with (subagent key, explicit MCP env).
+pub(crate) fn scrub_env(cmd: &mut Command) {
+    cmd.env_clear();
+    for (k, v) in std::env::vars_os() {
+        if !is_secret_env(&k) {
+            cmd.env(&k, &v);
+        }
+    }
+}
+
+/// `PR_SET_NO_NEW_PRIVS` for `pre_exec`: a confined child must not gain
+/// privileges via setuid binaries. Failure aborts the spawn (fail-closed).
+fn no_new_privs() -> std::io::Result<()> {
+    // SAFETY: prctl with a constant flag; no pointers are dereferenced.
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// One skill found on disk: directory name, one-line description from the
@@ -275,6 +307,7 @@ fn run_bounded(
     input: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<(Option<i32>, bool, String)> {
+    scrub_env(&mut cmd);
     let tmp = session_dir.join("tmp");
     std::fs::create_dir_all(&tmp)?;
     let log_path = tmp.join(format!("{tag}-{}.log", std::process::id()));
@@ -291,6 +324,7 @@ fn run_bounded(
             if libc::setpgid(0, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            no_new_privs()?;
             let lim = libc::rlimit {
                 rlim_cur: MAX_FSIZE,
                 rlim_max: MAX_FSIZE,
@@ -596,6 +630,7 @@ fn run_bash_limited(session: &mut Session, args: &[u8], fsize: u64) -> Result<To
         .join(format!("bash-{}.log", std::process::id()));
     let file = std::fs::File::create(&log_path)?;
     let mut cmd = Command::new("/bin/sh");
+    scrub_env(&mut cmd);
     cmd.arg("-c")
         .arg(&a.command)
         .stdin(Stdio::null())
@@ -607,6 +642,7 @@ fn run_bash_limited(session: &mut Session, args: &[u8], fsize: u64) -> Result<To
             if libc::setpgid(0, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            no_new_privs()?;
             // A runaway command must not fill a 1 GB disk before the timeout.
             let lim = libc::rlimit {
                 rlim_cur: fsize,
@@ -958,6 +994,10 @@ fn run_subagent(session: &mut Session, args: &[u8], ctx: Option<&ToolCtx>) -> Re
     let file = std::fs::File::create(&log_path)?;
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(exe);
+    scrub_env(&mut cmd);
+    // The subagent is this same binary and needs the active profile's key;
+    // re-add exactly that one after scrubbing every other secret.
+    cmd.env(ctx.api_key_env, ctx.api_key);
     cmd.arg("ask");
     if ctx.yolo {
         cmd.arg("--yolo");
@@ -980,6 +1020,7 @@ fn run_subagent(session: &mut Session, args: &[u8], ctx: Option<&ToolCtx>) -> Re
             if libc::setpgid(0, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            no_new_privs()?;
             let lim = libc::rlimit {
                 rlim_cur: MAX_FSIZE,
                 rlim_max: MAX_FSIZE,
@@ -1134,6 +1175,8 @@ mod tests {
             depth: 1,
             yolo: false,
             ext: &ext,
+            api_key_env: "DEEPSEEK_API_KEY",
+            api_key: "sk-test",
         };
         let r = dispatch_ctx(&mut s, "subagent", br#"{"task":"hola"}"#, Some(&ctx));
         assert!(!r.ok && r.text.contains("nesting"), "{}", r.text);
@@ -1374,6 +1417,8 @@ mod tests {
             depth: 0,
             yolo: false,
             ext: &ext,
+            api_key_env: "DEEPSEEK_API_KEY",
+            api_key: "sk-test",
         };
         let r = dispatch_ctx(&mut s, "skill", br#"{"name":"demo"}"#, Some(&ctx));
         assert!(r.ok, "{}", r.text);
@@ -1433,6 +1478,8 @@ mod tests {
             depth: 0,
             yolo: false,
             ext: &ext,
+            api_key_env: "DEEPSEEK_API_KEY",
+            api_key: "sk-test",
         };
         let r = dispatch_ctx(&mut s, "eco_hola", br#"{"texto":"hola"}"#, Some(&ctx));
         assert!(r.ok, "{}", r.text);
