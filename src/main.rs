@@ -15,6 +15,9 @@ mod deepseek;
 mod mcp;
 #[cfg_attr(not(feature = "tls"), allow(dead_code))]
 mod session;
+// Phase A model is verified but not yet wired into the live store (Phase B).
+#[allow(dead_code)]
+mod slab;
 #[cfg_attr(not(feature = "tls"), allow(dead_code))]
 mod tools;
 mod transport;
