@@ -19,7 +19,9 @@
 | `wal::` | 7 passed (header 32 B, CRC32C, crash, EIO fail-stop, migrate) |
 | SSE loopback ×100 | `e2e_sse_loopback_100_turns_no_panic` passed |
 
-## Gate B — 10 invocaciones reales (proxy SubQ)
+## Gate B — 10 turnos reales exitosos sin pérdida (proxy SubQ)
+
+Conteo de cierre: t1–t8 + t9′/t10′ = **10 exitosos**; t9/t10 inválidos quedan como evidencia de error tipado, no cuentan como éxito. Más reapertura `REPLAY_OK`.
 
 Sesión aislada `gateb-real-1` (`ask --profile subq --model muse-ember-1.1-free`):
 
@@ -33,10 +35,14 @@ Sesión aislada `gateb-real-1` (`ask --profile subq --model muse-ember-1.1-free`
 | t6 | effort high* | 0 | 2145 | 2200 | 12608 | `SEIS` |
 | t7 | tool bash `ls .` (`--yolo`) | 0 | 1990 | 14434 | 12608 | listado correcto, exit 0 |
 | t8 | tool bash `pwd` (`--yolo`) | 0 | 1060 | 2334 | 12608 | `/mnt/disk-c/Proyectos/clarkode` |
-| t9 | modelo inválido | 1 | 149 | 149 | 12608 | HTTP 404 tipado `model_not_found` |
-| t10 | modelo inválido | 1 | 140 | 140 | 12608 | HTTP 404 tipado `model_not_found` |
+| t9 | modelo inválido (error tipado) | 1 | 149 | 149 | 12608 | HTTP 404 tipado `model_not_found` |
+| t10 | modelo inválido (error tipado) | 1 | 140 | 140 | 12608 | HTTP 404 tipado `model_not_found` |
+| t9' | texto (reposición exitosa) | 0 | 1034 | 1094 | 17092* | `NUEVE_OK` |
+| t10' | texto (reposición exitosa) | 0 | 1809 | 1878 | 17092* | `DIEZ_OK` |
 
-\* El perfil `subq` declara `supports_reasoning_effort=false`: el flag
+\* `maxrss` de t9′/t10′ es `RUSAGE_CHILDREN` acumulado del padre Python.
+
+\*\* El perfil `subq` declara `supports_reasoning_effort=false`: el flag
 `--effort high` se acepta en CLI pero no se envía al proxy (evidencia:
 `src/config.rs:22`, `src/main.rs` `supports_effort`). No se afirma
 reasoning real del upstream.
@@ -53,6 +59,22 @@ reasoning real del upstream.
 | WAL migrado | **35 registros, último LSN 35, 5584 B**, sha256 `da77aa996ad58cbcd93d00da7c2b52c2903004d0b78e71adb9909eaebb639492` |
 | Equivalencia | `wal_payloads == jsonl_lines` en orden = **true** (35 == 35) |
 | `events.jsonl` tras migrate | intacto (mismo sha256) |
+
+## Cierre Gate B — 2 turnos extra + replay/WAL final
+
+| Medición | Valor |
+|---|---|
+| t9′ `NUEVE_OK` | rc=0, TTFT 1034 ms, total 1094 ms |
+| t10′ `DIEZ_OK` | rc=0, TTFT 1809 ms, total 1878 ms |
+| JSONL antes de t9′/t10′ | 35 líneas, 4499 B, sha256 `4e6d9b089cc7ff513ca6e8acc273fa789345bb87048ba2726e89248bce2e2a32` |
+| JSONL después | 41 líneas, **5116 B**, sha256 `e700078d91701c24ba5d660b468c2eb0937e6d67f1f683a23d67d9951a47be46` |
+| Delta | +6 líneas (3/turno), prefijo preservado (`prefix_preserved=True`) |
+| WAL re-migrado | **41 registros, último LSN 41, 6387 B**, sha256 `c2c0a5c48ad79533fa81351ff904aea39a0c76927c7d482e6d083f784a1e34ba` |
+| Equivalencia | `wal_payloads == jsonl_lines` = **true** (41 == 41) |
+
+Nota de procedimiento: un primer intento extra con clave truncada devolvió
+401 y dejó una línea de usuario colgante; se restauró el JSONL a las 35
+líneas verificando el sha256 conocido antes de re-ejecutar con éxito.
 
 ## NO-GO explícito: cutover WAL
 
