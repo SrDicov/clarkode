@@ -635,6 +635,21 @@ impl Session {
         Ok(dropped)
     }
 
+    /// Record a cancelled turn's partial assistant output as an inert audit
+    /// record: replay ignores it (it is not a message) but the bytes that
+    /// reached the user before Ctrl-C survive in the WAL.
+    pub fn audit_partial(&mut self, partial: &[u8]) -> Result<()> {
+        if partial.is_empty() {
+            return Ok(());
+        }
+        let mut line = Vec::with_capacity(partial.len() + 32);
+        line.extend_from_slice(br#"{"seq":0,"kind":"audit","partial":"#);
+        json_escape_into(std::str::from_utf8(partial).unwrap_or(""), &mut line);
+        line.push(b'}');
+        self.wal.append(crate::wal::KIND_AUDIT, 0, &line)?;
+        Ok(())
+    }
+
     pub fn history_bytes(&self) -> u64 {
         self.history_bytes
     }
@@ -1157,6 +1172,20 @@ mod tests {
             })
             .count();
         assert_eq!(archives, KEEP_ARCHIVES);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn audit_partial_is_inert_on_replay() {
+        let dir = tmpdir("audit");
+        let mut s = Session::open(&dir).unwrap();
+        s.append(msg(Role::User, b"pregunta")).unwrap();
+        s.audit_partial(b"respuesta a medias").unwrap();
+        s.audit_partial(b"").unwrap();
+        drop(s);
+        let s = Session::open(&dir).unwrap();
+        assert_eq!(s.messages.len(), 1, "audit is not a message");
+        assert_eq!(s.usage.in_tokens, 0, "audit is not usage");
         std::fs::remove_dir_all(&dir).ok();
     }
 

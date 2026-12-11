@@ -1427,11 +1427,12 @@ impl Agent {
         content_length: u64,
         sink: &mut dyn FnMut(AgentEvent<'_>),
     ) -> Result<Sent> {
+        let mut partial: Vec<u8> = Vec::new();
         let stream = match connect_stream(&self.base) {
             Ok(s) => s,
             Err(e) => return retry_or_fatal(e),
         };
-        exchange(
+        let res = exchange(
             stream,
             &self.base,
             &self.api_key,
@@ -1442,12 +1443,21 @@ impl Agent {
             self.effort_opt(),
             content_length,
             &mut |delta| {
+                match delta {
+                    Delta::Reasoning(text) | Delta::Content(text) => {
+                        partial.extend_from_slice(text.as_bytes());
+                    }
+                }
                 sink(match delta {
                     Delta::Reasoning(text) => AgentEvent::Reasoning(text),
                     Delta::Content(text) => AgentEvent::Content(text),
                 })
             },
-        )
+        );
+        if matches!(&res, Err(Error::Cancelled)) {
+            self.session.audit_partial(&partial)?;
+        }
+        res
     }
 }
 

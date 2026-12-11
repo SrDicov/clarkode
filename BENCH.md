@@ -139,6 +139,24 @@ Hardware: Intel Core i5-7500 @ 3.40GHz; fecha 2026-12-11 (UTC).
   22) sin respuesta; el retry posterior conserva el historial y termina
   RETRY_OK. No hay perdida de turnos previos.
 
+
+## Fase C: SSE real, strace y SIGINT (sobre 9d81faa)
+
+- SSE x100 real contra el proxy SubQ (HTTP plano, 100 sesiones efimeras):
+  **ok=100 fail=0** en 191 s. TLS real NO-GO: el unico endpoint no habla
+  TLS; el path TLS/rustls sigue cubierto por el test loopback.
+- strace de un turno real (-f, close/read/write/poll): **12 close(), 0
+  reintentados con EINTR**, 0 EINTR en el turno; poll por nivel visible
+  (POLLOUT solo mientras hay escritura pendiente). El manejo de EINTR en
+  read/write/poll esta en transporte y documentado en GAP.md seccion 7.
+- SIGINT a mitad de stream: rc=130, error tipado 'clarkode: cancelled',
+  la linea de usuario queda en el WAL y el turno siguiente
+  (RETRY_SIGINT_OK) reabre con historial intacto: turno no perdido.
+- Parcial en WAL: implementado como registro KIND_AUDIT inerte
+  (audit_partial; el replay lo ignora, test audit_partial_is_inert_on_replay).
+  No observable en vivo con este proxy: bufferiza la respuesta completa
+  (TTFT ~= total; no hay deltas que preservar antes del SIGINT).
+
 ## Reproducción
 
 ```sh
