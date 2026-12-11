@@ -100,6 +100,45 @@ reales del Gate B fueron con WAL aditivo; el cutover se verificó por
 replay/hash sobre copias, no con turnos nuevos contra el proxy. Sin tag
 nuevo hasta cerrar el release.
 
+
+## Gate B-Real: 10 turnos nuevos sobre el WAL VIVO (9d81faa)
+
+Endpoint disponible: proxy SubQ del VPS (http://107.173.248.231:8090/v1,
+HTTP plano, perfil subq, modelo muse-ember-1.1-free); no hay endpoint
+TLS ni clave de api.deepseek.com en esta maquina. supports_reasoning_effort=false:
+--effort high se acepta en CLI pero no se envia al upstream (*).
+Hardware: Intel Core i5-7500 @ 3.40GHz; fecha 2026-12-11 (UTC).
+
+| # | Turno | rc | TTFT (ms) | total (ms) | Resultado |
+|---|-------|----|-----------|------------|-----------|
+| t1 | texto | 0 | 2790 | 2836 | UNO_OK |
+| t2 | texto | 0 | 1133 | 1178 | DOS_OK |
+| t3 | texto | 0 | 2055 | 2101 | TRES_OK |
+| t4 | effort high* | 0 | 2088 | 2133 | CUATRO_OK |
+| t5 | effort high* | 0 | 1066 | 1112 | CINCO_OK |
+| t6 | effort high* | 0 | 1111 | 1156 | SEIS_OK |
+| t7 | tool bash ls src (--yolo) | 0 | 1544 | 4067 | tool ok exit 0, SIETE_OK |
+| t8 | tool bash ls .clarkode (--yolo) | 0 | 1722 | 2746 | tool ok exit 0, OCHO_OK |
+| t9 | modelo invalido | 1 | 196 | 196 | HTTP 404 tipado model_not_found |
+| t10 | modelo invalido | 1 | 194 | 194 | HTTP 404 tipado model_not_found |
+| retry | tras los errores | 0 | 1320 | 1376 | RETRY_OK (sin perdida) |
+
+- VmHWM pico hijos (RUSAGE_CHILDREN.ru_maxrss, acumulado del padre
+  Python, no USS por proceso): **12480 KiB**.
+- WAL vivo gateb-live-1: **35 registros, LSN final 35, 5315 B**, sha256
+  ada09aae03e53c3314b095f36ffe226e656e42099939563bc3700f4d2e43cb98.
+- Reapertura (replay de events.wal): **24 msgs, seq 25, usage in=85655
+  out=845, hit=76936 miss=1117**; identico al acumulado que el propio CLI
+  reporto en el ultimo turno (in=85655 out=845) y al sha256 pre/post
+  open (sin mutacion).
+- Original gateb-real-1 (no copia) abierto por el binario nuevo:
+  **28 msgs, seq 29, usage 102084/1143** (hit 93040, miss 1444); sha256
+  events.wal c2c0a5c4... (6387 B) y events.jsonl e700078d...
+  identicos antes y despues.
+- Observacion: un turno fallido deja la linea de usuario en el WAL (seq 21,
+  22) sin respuesta; el retry posterior conserva el historial y termina
+  RETRY_OK. No hay perdida de turnos previos.
+
 ## Reproducción
 
 ```sh
