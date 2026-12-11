@@ -103,6 +103,7 @@ impl McpServer {
                 if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+                crate::sandbox::confine();
                 Ok(())
             });
         }

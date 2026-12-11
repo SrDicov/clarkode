@@ -325,6 +325,7 @@ fn run_bounded(
                 return Err(std::io::Error::last_os_error());
             }
             no_new_privs()?;
+            crate::sandbox::confine();
             let lim = libc::rlimit {
                 rlim_cur: MAX_FSIZE,
                 rlim_max: MAX_FSIZE,
@@ -643,6 +644,7 @@ fn run_bash_limited(session: &mut Session, args: &[u8], fsize: u64) -> Result<To
                 return Err(std::io::Error::last_os_error());
             }
             no_new_privs()?;
+            crate::sandbox::confine();
             // A runaway command must not fill a 1 GB disk before the timeout.
             let lim = libc::rlimit {
                 rlim_cur: fsize,
@@ -1021,6 +1023,7 @@ fn run_subagent(session: &mut Session, args: &[u8], ctx: Option<&ToolCtx>) -> Re
                 return Err(std::io::Error::last_os_error());
             }
             no_new_privs()?;
+            crate::sandbox::confine();
             let lim = libc::rlimit {
                 rlim_cur: MAX_FSIZE,
                 rlim_max: MAX_FSIZE,
