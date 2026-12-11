@@ -168,3 +168,17 @@ cargo test --no-default-features
 cargo build --release --target x86_64-unknown-linux-musl
 clarkode migrate --from-jsonl --session <ruta-sesion>
 ```
+
+
+## Bench generado (scripts/bench.sh, seed=42)
+
+| Medición | Valor |
+|---|---|
+| Fecha (UTC) | 2026-12-11T01:32:56Z |
+| CPU | Intel(R) Core(TM) i5-7500 CPU @ 3.40GHz |
+| Binario | clarkode |
+| Cold start --version x100 | mediana 1 ms, P99 1 ms |
+| Tamaño stripped | 2024368 B |
+| TTFT primer byte (mediana 10): 1312 ms | |
+| VmHWM pico hijo: 1624 KiB (muestreo /proc/<pid>/status) | |
+| WAL append puro: prefijo intacto (4a48a23dae0c0421..., 7556 B); final f172befcfe0ba41c... 8709 B | |
