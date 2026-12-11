@@ -1340,4 +1340,41 @@ mod tests {
         assert!(s.starts_with(r#"{"model":"deepseek-flash","messages":[{},{"role":"user","content":[{"type":"text","text":"mira"},{"type":"image_url""#));
         std::fs::remove_file(&path).ok();
     }
+
+    /// 1M random streams through SseReader with random read splits.
+    /// Run with: cargo test --release -- --ignored fuzz_sse_split_1m
+    #[test]
+    #[ignore = "1M iterations; run in release"]
+    fn fuzz_sse_split_1m() {
+        struct RandChunks<'a> {
+            data: &'a [u8],
+            pos: usize,
+            st: &'a mut u64,
+        }
+        impl std::io::Read for RandChunks<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let want = (crate::core::test_rand(self.st) % 17 + 1) as usize;
+                let n = want.min(buf.len()).min(self.data.len() - self.pos);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        let mut st = 0x5eed_1234_5678_9abc;
+        for _ in 0..1_000_000 {
+            let len = (crate::core::test_rand(&mut st) % 256) as usize;
+            let data: Vec<u8> = (0..len)
+                .map(|_| (crate::core::test_rand(&mut st) & 0xff) as u8)
+                .collect();
+            let mut r = SseReader::new(RandChunks {
+                data: &data,
+                pos: 0,
+                st: &mut st,
+            });
+            while let Ok(Some(_)) = r.next_event() {}
+        }
+    }
 }

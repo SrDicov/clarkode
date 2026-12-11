@@ -607,4 +607,21 @@ mod tests {
         assert_eq!(replay_wal(&dir.join(WAL_FILE)).unwrap().records.len(), 2);
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// 1M random headers through decode+CRC validation: no panic.
+    /// Run with: cargo test --release -- --ignored fuzz_wal_decode_1m
+    #[test]
+    #[ignore = "1M iterations; run in release"]
+    fn fuzz_wal_decode_1m() {
+        let mut st = 0x1234_5678_9abc_def0;
+        for _ in 0..1_000_000 {
+            let len = (crate::core::test_rand(&mut st) % 96) as usize;
+            let bytes: Vec<u8> = (0..len)
+                .map(|_| (crate::core::test_rand(&mut st) & 0xff) as u8)
+                .collect();
+            if let Some(h) = WalRecordHeader::decode(&bytes) {
+                let _ = h.valid(&bytes);
+            }
+        }
+    }
 }
