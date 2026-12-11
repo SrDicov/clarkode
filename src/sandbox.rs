@@ -384,16 +384,9 @@ mod tests {
         crate::tools::dispatch(session, "bash", args.as_bytes())
     }
 
-    #[test]
-    fn process_tree_is_killed_on_timeout() {
-        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    fn run_tree_scenario() -> (ToolRun, u32) {
         let (mut s, dir) = session();
         let run = bash_timeout(&mut s, "sleep 30 & echo GRANDCHILD=$!; sleep 30", 1);
-        assert!(
-            run.text.contains("killed: timeout or cancel"),
-            "timeout must be reported: {}",
-            run.text
-        );
         let pid: u32 = run
             .text
             .split("GRANDCHILD=")
@@ -401,6 +394,25 @@ mod tests {
             .and_then(|t| t.split_whitespace().next())
             .and_then(|n| n.parse().ok())
             .expect("grandchild pid in output");
+        std::fs::remove_dir_all(&dir).ok();
+        (run, pid)
+    }
+
+    #[test]
+    fn c1_timeout_kills_process_tree() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (run, _pid) = run_tree_scenario();
+        assert!(
+            run.text.contains("killed: timeout or cancel"),
+            "killpg(SIGTERM)->200ms->SIGKILL must be reported: {}",
+            run.text
+        );
+    }
+
+    #[test]
+    fn c2_grandchild_does_not_survive() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_run, pid) = run_tree_scenario();
         let mut gone = false;
         for _ in 0..200 {
             if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
@@ -410,7 +422,6 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(gone, "grandchild {pid} survived the process-group kill");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
