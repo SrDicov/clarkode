@@ -308,6 +308,9 @@ fn seccomp() -> std::io::Result<()> {
 pub static FORCE_LANDLOCK_FAIL: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+// ponytail: the process tree is killed by killpg (tools::wait_with_timeout:
+// SIGTERM, 200 ms grace, SIGKILL). cgroup.kill would catch setsid escapees but
+// needs cgroup delegation; use systemd-run --scope when it exists.
 /// Apply the sandbox to the calling child, between fork and exec. Requires
 /// PR_SET_NO_NEW_PRIVS first. Any failure is fail-closed: _exit(126).
 pub fn confine() {
@@ -371,6 +374,43 @@ mod tests {
             .next()
             .and_then(|l| l.strip_prefix("exit: "))
             .and_then(|n| n.parse().ok())
+    }
+
+    fn bash_timeout(session: &mut crate::session::Session, cmd: &str, secs: u64) -> ToolRun {
+        let args = format!(
+            "{{\"command\":{},\"timeout_s\":{secs}}}",
+            serde_json::to_string(cmd).unwrap()
+        );
+        crate::tools::dispatch(session, "bash", args.as_bytes())
+    }
+
+    #[test]
+    fn process_tree_is_killed_on_timeout() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut s, dir) = session();
+        let run = bash_timeout(&mut s, "sleep 30 & echo GRANDCHILD=$!; sleep 30", 1);
+        assert!(
+            run.text.contains("killed: timeout or cancel"),
+            "timeout must be reported: {}",
+            run.text
+        );
+        let pid: u32 = run
+            .text
+            .split("GRANDCHILD=")
+            .nth(1)
+            .and_then(|t| t.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .expect("grandchild pid in output");
+        let mut gone = false;
+        for _ in 0..200 {
+            if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(gone, "grandchild {pid} survived the process-group kill");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
