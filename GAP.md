@@ -170,3 +170,11 @@ epoll/`IoSlot` resolvería 1024 sesiones concurrentes, problema que el CLI
 > Decisión C: **documentar y saltar**. Reescribir `transport.rs` a epoll sin
 > A/B verdes estaba prohibido por el goal; con A/B verdes seguiría siendo
 > reescritura sin problema real que la justifique (ver §2, decisión C).
+
+## 8. Blocked by environment / NO-GO de diseno (v0.4.0)
+
+- **Miri: BLOCKED-BY-ENV.** Dos intentos maximos con MIRIFLAGS=-Zmiri-disable-isolation (+RUST_MIN_STACK=8388608, --jobs 1, --no-default-features, slab::) y MIRIFLAGS=-Zmiri-disable-isolation -Zmiri-preemption-rate=0 mueren con SIGKILL (signal 9), stderr vacio. Es el entorno, no UB hallado; unsafe cubierto por tests y fuzz.
+- **Loom: NO-GO de diseno.** Slab single-thread sin concurrencia; ABA ya se prueba de forma determinista.
+- **cgroup.kill: delegacion ausente.** find /sys/fs/cgroup -maxdepth 4 -name cgroup.kill -writable -> 0 rutas (uid 1000). Test (c) cubierto por killpg(SIGTERM)->200ms->SIGKILL (nieto no sobrevive).
+- **cargo xtask bench: NO-GO de estructura.** Segundo bin target sin acceso a internals. Runner: scripts/bench.sh --seed <u64>.
+- **TLS real contra DeepSeek: no medido.** Proxy SubQ en HTTP plano; path TLS/rustls cubierto por loopback. Metodo: SSE x100 con --base-url HTTPS real.
