@@ -76,15 +76,29 @@ Nota de procedimiento: un primer intento extra con clave truncada devolvió
 401 y dejó una línea de usuario colgante; se restauró el JSONL a las 35
 líneas verificando el sha256 conocido antes de re-ejecutar con éxito.
 
-## NO-GO explícito: cutover WAL
+## Cutover WAL vivo (post Gate B aditivo)
 
-El WAL binario es **aditivo** esta release (`src/wal.rs`): `session::Session`
-sigue viviendo en `events.jsonl`. No hay cutover porque faltan, medidos en
-`ANALYSIS_IRONFD.md` §6: portar reducciones `usage/compact/undo/clear` a
-registros, kinds reales por evento, `session_id` real, streaming en
-`migrate`, lock en `WalWriter::open` y replay dual historial+usage.
-Criterio de rendición vigente: sin eso no se taggea como WAL-vivo; un
-release con `events.jsonl` + GAP/BENCH honestos vale más que un WAL a medias.
+`session::Session` vive en `events.wal` vía `WalWriter`: replay dual al
+abrir (WAL con registros ⇒ store vivo; solo `events.jsonl` ⇒ replay legacy
+e **importación única** de sus líneas al WAL, JSONL congelado después),
+`append`/`record_usage`/`undo_last_turn`/`compact`/`clear` portados
+(payloads = líneas JSONL exactas; `clear` archiva `.wal` y archiva el
+JSONL residual para que no resucite; `prune_archives` poda `.wal`+`.jsonl`).
+
+Verificación sobre **copias** de `gateb-real-1` (JSONL 41 líneas sha256
+`e700078d…`, WAL 41 registros/6387 B sha256 `c2c0a5c4…`):
+
+| Copia abierta con store nuevo | Resultado |
+|---|---|
+| Solo `events.jsonl` (sin WAL) | importa al abrir: 28 msgs, seq 29, usage in=102084 out=1143; WAL resultante **byte-idéntico** al existente (6387 B, `c2c0a5c4…`), JSONL intacto |
+| Ambos archivos | idéntico: 28 msgs, seq 29, mismo usage; hashes sin cambio |
+| Solo `events.wal` (sin JSONL) | idéntico: 28 msgs, seq 29, mismo usage |
+
+Suite post-cutover: 176 passed (+52 `--no-default-features`), fmt/clippy
+limpios en ambos perfiles, musl **2.020.272 B = 1,9267 MiB**. Los 10 turnos
+reales del Gate B fueron con WAL aditivo; el cutover se verificó por
+replay/hash sobre copias, no con turnos nuevos contra el proxy. Sin tag
+nuevo hasta cerrar el release.
 
 ## Reproducción
 

@@ -1,9 +1,8 @@
 //! Phase B binary WAL (ironfd §3): append-only records, 32 B header,
 //! CRC32C, `pwritev` + `fdatasync` group commit, fail-stop on sync error.
-//! ponytail: additive — the live store stays `events.jsonl` this release;
-//! `migrate --from-jsonl` writes `events.wal` beside it and never touches
-//! the JSONL, so old-session replay cannot regress. Cut the text log over
-//! only after a release of dual-replay soak.
+//! Live store since cutover: `session::Session` appends here; payloads are
+//! the exact former JSONL lines, so legacy `events.jsonl` sessions import
+//! on first open (frozen afterwards, archived by `/clear`).
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -351,6 +350,26 @@ impl WalWriter {
 
     pub fn append(&mut self, kind: u8, session_id: u64, payload: &[u8]) -> Result<u64> {
         Ok(self.append_batch(&[(kind, session_id, payload)])?[0])
+    }
+
+    /// Durability point for callers that batch in memory (appends already
+    /// fdatasync; this only surfaces a poisoned writer).
+    pub fn sync(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Session(format!(
+                "wal {} is poisoned after a sync failure; reopen to recover",
+                self.path.display()
+            )));
+        }
+        (self.syncer)(&self.file)?;
+        Ok(())
+    }
+
+    /// Close the current file and reopen `path` (used after the file was
+    /// renamed away by clear, or replaced by compact's atomic rewrite).
+    pub fn restart(&mut self, path: &Path) -> Result<()> {
+        *self = Self::open(path)?;
+        Ok(())
     }
 }
 

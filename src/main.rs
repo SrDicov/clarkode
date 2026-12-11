@@ -1727,7 +1727,9 @@ fn migrate_cmd(args: &[String]) -> Result<()> {
         dir.join(crate::session::LOG_FILE).display(),
         dir.join(wal::WAL_FILE).display()
     );
-    println!("events.jsonl untouched; replay of old sessions still works");
+    println!(
+        "events.jsonl kept frozen as legacy; sessions now append to events.wal (dual replay on open)"
+    );
     Ok(())
 }
 

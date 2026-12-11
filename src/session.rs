@@ -41,9 +41,23 @@ struct UsageLine {
 }
 
 fn usage_line(input: u64, out: u64, hit: u64, miss: u64, cost: f64) -> String {
+    // WAL payload: no trailing newline (JSONL legacy lines had one; the
+    // parser tolerates either).
     format!(
-        "{{\"seq\":0,\"kind\":\"usage\",\"in\":{input},\"out\":{out},\"hit\":{hit},\"miss\":{miss},\"cost\":{cost:.9}}}\n"
+        "{{\"seq\":0,\"kind\":\"usage\",\"in\":{input},\"out\":{out},\"hit\":{hit},\"miss\":{miss},\"cost\":{cost:.9}}}"
     )
+}
+
+fn fold_usage(t: &mut UsageTotals, line: &[u8]) {
+    if let Ok(u) = serde_json::from_slice::<UsageLine>(line)
+        && u.kind == "usage"
+    {
+        t.in_tokens += u.in_tokens;
+        t.out_tokens += u.out;
+        t.cache_hit += u.hit;
+        t.cache_miss += u.miss;
+        t.cost_usd += u.cost;
+    }
 }
 
 /// Sum every usage record in the log. Metrics are not correctness-critical:
@@ -57,17 +71,15 @@ fn replay_usage(path: &Path) -> UsageTotals {
         .split(b'\n')
         .map_while(std::result::Result::ok)
     {
-        if let Ok(u) = serde_json::from_slice::<UsageLine>(&line)
-            && u.kind == "usage"
-        {
-            t.in_tokens += u.in_tokens;
-            t.out_tokens += u.out;
-            t.cache_hit += u.hit;
-            t.cache_miss += u.miss;
-            t.cost_usd += u.cost;
-        }
+        fold_usage(&mut t, &line);
     }
     t
+}
+
+fn fold_usage_payloads(t: &mut UsageTotals, records: &[crate::wal::WalRecord]) {
+    for r in records {
+        fold_usage(t, &r.payload);
+    }
 }
 /// Fixed layout of a session directory.
 pub const LOG_FILE: &str = "events.jsonl";
@@ -102,13 +114,47 @@ pub struct SessionInfo {
 }
 
 pub fn session_info(dir: &Path) -> SessionInfo {
-    let msgs = replay(&dir.join(LOG_FILE)).map(|m| m.len()).unwrap_or(0);
-    let u = replay_usage(&dir.join(LOG_FILE));
+    let (msgs, u) = replay_session_dir(dir);
     SessionInfo {
         title: session_title(dir),
-        msgs,
+        msgs: msgs.len(),
         size: log_len(dir),
         cost_usd: u.cost_usd,
+    }
+}
+
+/// Dual replay for a session directory: if `events.wal` exists it is the
+/// live store; otherwise a legacy `events.jsonl` is replayed (and imported
+/// into the WAL by the writer that opens the session). Returns messages
+/// and folded usage.
+fn replay_session_dir(dir: &Path) -> (Vec<StoredMessage>, UsageTotals) {
+    let wal_path = dir.join(crate::wal::WAL_FILE);
+    if wal_path.exists()
+        && let Ok(r) = crate::wal::replay_wal(&wal_path)
+    {
+        let mut msgs = Vec::new();
+        let mut usage = UsageTotals::default();
+        for rec in &r.records {
+            fold_usage(&mut usage, &rec.payload);
+            apply_payload(&mut msgs, &rec.payload);
+        }
+        // Errors inside payloads were validated when written; a bad
+        // payload here is corruption — surface nothing (best-effort
+        // listing), the writer's open is strict via replay_wal CRC.
+        return (msgs, usage);
+    }
+    let msgs = replay(&dir.join(LOG_FILE)).unwrap_or_default();
+    let usage = replay_usage(&dir.join(LOG_FILE));
+    (msgs, usage)
+}
+
+fn apply_payload(msgs: &mut Vec<StoredMessage>, payload: &[u8]) {
+    if let Ok(Some(Replayed::Msg(m))) = parse_log_line(payload) {
+        msgs.push(m);
+    } else if let Ok(Some(Replayed::Compact(keep))) = parse_log_line(payload) {
+        msgs.retain(|m: &StoredMessage| m.seq >= keep);
+    } else if let Ok(Some(Replayed::Undo(drop_from))) = parse_log_line(payload) {
+        msgs.retain(|m: &StoredMessage| m.seq < drop_from);
     }
 }
 
@@ -125,6 +171,10 @@ pub fn remove_session(dir: &Path) -> Result<()> {
 }
 
 pub fn log_len(dir: &Path) -> u64 {
+    let wal = dir.join(crate::wal::WAL_FILE);
+    if wal.exists() {
+        return std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+    }
     std::fs::metadata(dir.join(LOG_FILE))
         .map(|m| m.len())
         .unwrap_or(0)
@@ -134,7 +184,7 @@ pub struct Session {
     pub dir: PathBuf,
     pub seq: u32,
     pub messages: Vec<StoredMessage>,
-    log: File,
+    wal: crate::wal::WalWriter,
     _lock: File,
     next_result: u64,
     results_bytes: u64,
@@ -224,7 +274,8 @@ fn parse_log_line(line: &[u8]) -> Result<Option<Replayed>> {
 }
 
 /// Replay the log. A torn final line is discarded; corruption mid-file is an
-/// error naming the line number.
+/// error naming the line number. Legacy JSONL only: live sessions replay
+/// via `replay_session_dir`. Kept for `migrate` and old-session fallback.
 pub fn replay(path: &Path) -> Result<Vec<StoredMessage>> {
     let f = match File::open(path) {
         Ok(f) => f,
@@ -257,8 +308,24 @@ pub fn replay(path: &Path) -> Result<Vec<StoredMessage>> {
     Ok(out)
 }
 
-fn open_log(path: &Path) -> Result<File> {
-    Ok(OpenOptions::new().create(true).append(true).open(path)?)
+/// Legacy JSONL lines of a session dir, torn tail dropped (same rules as
+/// `wal::migrate_dir`). Used once to import a pre-cutover session into WAL.
+fn legacy_jsonl_lines(dir: &Path) -> Vec<Vec<u8>> {
+    let src = dir.join(LOG_FILE);
+    let Ok(bytes) = std::fs::read(&src) else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            if i > start {
+                lines.push(bytes[start..i].to_vec());
+            }
+            start = i + 1;
+        }
+    }
+    lines
 }
 
 /// One writer per session directory. The lock lives on a fixed file so it
@@ -326,11 +393,52 @@ impl Session {
         let results = dir.join(RESULTS_DIR);
         std::fs::create_dir_all(&results)?;
         std::fs::create_dir_all(dir.join(TMP_DIR))?;
-        let log_path = dir.join(LOG_FILE);
-        let messages = replay(&log_path)?;
-        let seq = messages.last().map(|m| m.seq + 1).unwrap_or(1);
         let lock = lock_session(dir)?;
-        let log = open_log(&log_path)?;
+        let wal_path = dir.join(crate::wal::WAL_FILE);
+        let wal_records = if wal_path.exists() {
+            crate::wal::replay_wal(&wal_path)?.records
+        } else {
+            Vec::new()
+        };
+        // Legacy import: a pre-cutover session (or an empty WAL left by a
+        // crashed first open) still has its history in events.jsonl. Import
+        // it once into the WAL; the JSONL stays frozen on disk afterwards.
+        // ponytail: import only when the WAL holds no records; /clear
+        // archives any lingering JSONL so it can never resurrect.
+        let (messages, usage, wal) = if wal_records.is_empty() && dir.join(LOG_FILE).exists() {
+            let messages = replay(&dir.join(LOG_FILE))?;
+            let usage = replay_usage(&dir.join(LOG_FILE));
+            let lines = legacy_jsonl_lines(dir);
+            let mut w = crate::wal::WalWriter::open(&wal_path)?;
+            if !lines.is_empty() {
+                let items: Vec<(u8, u64, &[u8])> = lines
+                    .iter()
+                    .map(|l| (crate::wal::KIND_MSG, 0, l.as_slice()))
+                    .collect();
+                w.append_batch(&items)?;
+            }
+            (messages, usage, w)
+        } else {
+            let mut usage = UsageTotals::default();
+            fold_usage_payloads(&mut usage, &wal_records);
+            let mut messages = Vec::new();
+            for rec in &wal_records {
+                match parse_log_line(&rec.payload).map_err(|e| {
+                    Error::Session(format!("events.wal lsn {}: {e}", rec.header.lsn))
+                })? {
+                    Some(Replayed::Msg(m)) => messages.push(m),
+                    Some(Replayed::Compact(keep)) => {
+                        messages.retain(|m: &StoredMessage| m.seq >= keep)
+                    }
+                    Some(Replayed::Undo(drop_from)) => {
+                        messages.retain(|m: &StoredMessage| m.seq < drop_from)
+                    }
+                    None => {}
+                }
+            }
+            (messages, usage, crate::wal::WalWriter::open(&wal_path)?)
+        };
+        let seq = messages.last().map(|m| m.seq + 1).unwrap_or(1);
         let mut max_id = 0u64;
         let mut results_bytes = 0u64;
         for entry in std::fs::read_dir(&results)? {
@@ -349,12 +457,11 @@ impl Session {
             .iter()
             .map(|m| (m.wire.len() + m.reasoning.as_ref().map(|r| r.len()).unwrap_or(0)) as u64)
             .sum();
-        let usage = replay_usage(&log_path);
         Ok(Session {
             dir: dir.to_path_buf(),
             seq,
             messages,
-            log,
+            wal,
             _lock: lock,
             next_result: max_id + 1,
             results_bytes,
@@ -399,8 +506,9 @@ impl Session {
         msg.seq = self.seq;
         self.seq += 1;
         let line = self.log_line(&msg);
-        self.log.write_all(&line)?;
-        self.log.write_all(b"\n")?;
+        // WAL group-commit per append: durability matches the old
+        // `sync()`-per-turn contract, with CRC+LSN instead of text lines.
+        self.wal.append(crate::wal::KIND_MSG, 0, &line)?;
         self.messages.push(msg);
         Ok(self.seq - 1)
     }
@@ -430,15 +538,22 @@ impl Session {
 
     /// Archive the log and start an empty session (the lock moves to the new file).
     pub fn clear(&mut self) -> Result<PathBuf> {
-        self.log.sync_data()?;
-        let log_path = self.dir.join(LOG_FILE);
+        self.wal.sync()?;
+        let wal_path = self.dir.join(crate::wal::WAL_FILE);
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        let archived = self.dir.join(format!("events.{stamp}.jsonl"));
-        std::fs::rename(&log_path, &archived)?;
-        self.log = open_log(&log_path)?;
+        let archived = self.dir.join(format!("events.{stamp}.wal"));
+        std::fs::rename(&wal_path, &archived)?;
+        self.wal.restart(&wal_path)?;
+        // A frozen pre-cutover JSONL would otherwise be re-imported as
+        // history by the next open; archive it beside the WAL.
+        let jsonl = self.dir.join(LOG_FILE);
+        if jsonl.exists() {
+            let legacy = self.dir.join(format!("events.{stamp}.jsonl"));
+            let _ = std::fs::rename(&jsonl, &legacy);
+        }
         self.prune_archives(KEEP_ARCHIVES)?;
         self.messages.clear();
         self.seq = 1;
@@ -465,35 +580,34 @@ impl Session {
         Ok(dropped)
     }
 
-    /// Write only the live messages to a temp file, then rename over events.jsonl.
-    /// The `.lock` file is untouched, so the session stays exclusively ours.
+    /// Write only the live messages to a temp WAL, then rename over
+    /// events.wal. The `.lock` file is untouched, so the session stays
+    /// exclusively ours.
     fn rewrite_log(&mut self) -> Result<()> {
-        let path = self.dir.join(LOG_FILE);
-        let tmp = self.dir.join("events.jsonl.tmp");
+        let path = self.dir.join(crate::wal::WAL_FILE);
+        let tmp = self.dir.join("events.wal.tmp");
+        let _ = std::fs::remove_file(&tmp);
         {
-            let mut f = File::create(&tmp)?;
+            let mut w = crate::wal::WalWriter::open(&tmp)?;
             for m in &self.messages {
                 let line = self.log_line(m);
-                f.write_all(&line)?;
-                f.write_all(b"\n")?;
+                w.append(crate::wal::KIND_MSG, 0, &line)?;
             }
-            // Usage lines are not messages: rewrite the totals as one line so
-            // the session cost survives compaction and restart.
+            // Usage lines are not messages: rewrite the totals as one record
+            // so the session cost survives compaction and restart.
             let u = self.usage;
-            f.write_all(
-                usage_line(
-                    u.in_tokens,
-                    u.out_tokens,
-                    u.cache_hit,
-                    u.cache_miss,
-                    u.cost_usd,
-                )
-                .as_bytes(),
-            )?;
-            f.sync_all()?;
+            let line = usage_line(
+                u.in_tokens,
+                u.out_tokens,
+                u.cache_hit,
+                u.cache_miss,
+                u.cost_usd,
+            );
+            w.append(crate::wal::KIND_MSG, 0, line.as_bytes())?;
+            w.sync()?;
         }
         std::fs::rename(&tmp, &path)?;
-        self.log = open_log(&path)?;
+        self.wal.restart(&path)?;
         if let Ok(dir) = File::open(&self.dir) {
             dir.sync_all().ok();
         }
@@ -515,9 +629,8 @@ impl Session {
                 .iter()
                 .map(|m| (m.wire.len() + m.reasoning.as_ref().map(|r| r.len()).unwrap_or(0)) as u64)
                 .sum();
-            let line = format!("{{\"seq\":0,\"kind\":\"undo\",\"keep_seq\":{drop_from}}}\n");
-            self.log.write_all(line.as_bytes())?;
-            self.log.sync_data()?;
+            let line = format!("{{\"seq\":0,\"kind\":\"undo\",\"keep_seq\":{drop_from}}}");
+            self.wal.append(crate::wal::KIND_MSG, 0, line.as_bytes())?;
         }
         Ok(dropped)
     }
@@ -540,7 +653,7 @@ impl Session {
             u.cache_miss as u64,
             cost_usd,
         );
-        self.log.write_all(line.as_bytes())?;
+        self.wal.append(crate::wal::KIND_MSG, 0, line.as_bytes())?;
         self.usage.in_tokens += input as u64;
         self.usage.out_tokens += u.completion_tokens as u64;
         self.usage.cache_hit += u.cache_hit as u64;
@@ -553,10 +666,10 @@ impl Session {
         self.history_limit
     }
 
-    /// Durability point: once per turn, not per message.
+    /// Durability point: once per turn. WAL appends already fdatasync;
+    /// this surfaces a poisoned writer.
     pub fn sync(&mut self) -> Result<()> {
-        self.log.sync_data()?;
-        Ok(())
+        self.wal.sync()
     }
 
     /// Drop every stored reasoning field (start of a new user turn).
@@ -578,12 +691,13 @@ impl Session {
         for entry in std::fs::read_dir(&self.dir)? {
             let entry = entry?;
             let name = entry.file_name();
-            let Some(stamp) = name
-                .to_str()
-                .and_then(|n| n.strip_prefix("events."))
-                .and_then(|n| n.strip_suffix(".jsonl"))
-                .and_then(|n| n.parse::<u128>().ok())
-            else {
+            let Some(stamp) = name.to_str().and_then(|n| {
+                let body = n.strip_prefix("events.")?;
+                let body = body
+                    .strip_suffix(".jsonl")
+                    .or_else(|| body.strip_suffix(".wal"))?;
+                body.parse::<u128>().ok()
+            }) else {
                 continue;
             };
             archives.push((stamp, entry.path()));
@@ -757,7 +871,7 @@ mod tests {
     }
 
     #[test]
-    fn torn_final_line_is_discarded() {
+    fn torn_wal_tail_is_discarded() {
         let dir = tmpdir("torn");
         let mut s = Session::open(&dir).unwrap();
         s.append(msg(Role::User, br#""content":"uno""#)).unwrap();
@@ -765,10 +879,9 @@ mod tests {
         drop(s);
         let mut f = OpenOptions::new()
             .append(true)
-            .open(dir.join(LOG_FILE))
+            .open(dir.join(crate::wal::WAL_FILE))
             .unwrap();
-        f.write_all(br#"{"seq":2,"kind":"msg","role":"user","wire":"#)
-            .unwrap();
+        f.write_all(b"IFDW\x01\x01\x00").unwrap();
         drop(f);
         let s = Session::open(&dir).unwrap();
         assert_eq!(s.messages.len(), 1);
@@ -776,26 +889,39 @@ mod tests {
     }
 
     #[test]
-    fn corruption_mid_file_errors_with_line() {
+    fn legacy_corruption_mid_file_errors_with_line() {
+        // Pre-cutover JSONL corruption keeps the strict line-numbered error:
+        // replay must never silently drop a valid-looking middle record.
         let dir = tmpdir("corrupt");
-        let mut s = Session::open(&dir).unwrap();
-        s.append(msg(Role::User, br#""content":"uno""#)).unwrap();
-        s.sync().unwrap();
-        drop(s);
-        let mut f = OpenOptions::new()
-            .append(true)
-            .open(dir.join(LOG_FILE))
-            .unwrap();
-        f.write_all(b"not json\n").unwrap();
-        f.write_all(br#"{"seq":3,"kind":"msg","role":"user","wire":"\"content\":\"tres\""}"#)
-            .unwrap();
-        f.write_all(b"\n").unwrap();
-        drop(f);
+        std::fs::write(
+            dir.join(LOG_FILE),
+            b"{\"seq\":1,\"kind\":\"msg\",\"role\":\"user\",\"wire\":\"\\\"content\\\":\\\"uno\\\"\"}\nnot json\n{\"seq\":3,\"kind\":\"msg\",\"role\":\"user\",\"wire\":\"\\\"content\\\":\\\"tres\\\"\"}\n",
+        )
+        .unwrap();
         match Session::open(&dir) {
             Err(Error::Session(m)) => assert!(m.contains("line 2"), "{m}"),
             Err(e) => panic!("expected session error, got {e}"),
             Ok(_) => panic!("expected session error, got Ok"),
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn legacy_jsonl_session_imports_into_wal_on_open() {
+        let dir = tmpdir("legacyimport");
+        std::fs::write(
+            dir.join(LOG_FILE),
+            b"{\"seq\":1,\"kind\":\"msg\",\"role\":\"user\",\"wire\":\"\\\"content\\\":\\\"viejo\\\"\"}\n{\"seq\":2,\"kind\":\"msg\",\"role\":\"assistant\",\"wire\":\"\\\"content\\\":\\\"ok\\\"\"}\n",
+        )
+        .unwrap();
+        let mut s = Session::open(&dir).unwrap();
+        assert_eq!(s.messages.len(), 2);
+        assert!(dir.join(crate::wal::WAL_FILE).exists(), "wal created");
+        s.append(msg(Role::User, b"nuevo")).unwrap();
+        drop(s);
+        let s = Session::open(&dir).unwrap();
+        assert_eq!(s.messages.len(), 3);
+        assert_eq!(&*s.messages[2].wire, b"nuevo");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1020,9 +1146,13 @@ mod tests {
                     .unwrap()
                     .file_name()
                     .to_str()
-                    .and_then(|n| n.strip_prefix("events."))
-                    .and_then(|n| n.strip_suffix(".jsonl"))
-                    .and_then(|n| n.parse::<u128>().ok())
+                    .and_then(|n| {
+                        let body = n.strip_prefix("events.")?;
+                        let body = body
+                            .strip_suffix(".jsonl")
+                            .or_else(|| body.strip_suffix(".wal"))?;
+                        body.parse::<u128>().ok()
+                    })
                     .is_some()
             })
             .count();
@@ -1068,12 +1198,16 @@ mod tests {
             ))
             .unwrap();
         }
-        let before = std::fs::metadata(dir.join(LOG_FILE)).unwrap().len();
+        let before = std::fs::metadata(dir.join(crate::wal::WAL_FILE))
+            .unwrap()
+            .len();
         let keep = s.messages[15].seq;
         assert_eq!(s.compact(keep).unwrap(), 15);
-        let after = std::fs::metadata(dir.join(LOG_FILE)).unwrap().len();
+        let after = std::fs::metadata(dir.join(crate::wal::WAL_FILE))
+            .unwrap()
+            .len();
         assert!(after < before, "disk must shrink: {after} < {before}");
-        assert!(!dir.join("events.jsonl.tmp").exists());
+        assert!(!dir.join("events.wal.tmp").exists());
         assert!(Session::open(&dir).is_err(), "lock survives the rewrite");
         drop(s);
         let s = Session::open(&dir).unwrap();
