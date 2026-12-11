@@ -384,24 +384,31 @@ mod tests {
         crate::tools::dispatch(session, "bash", args.as_bytes())
     }
 
-    fn run_tree_scenario() -> (ToolRun, u32) {
+    fn run_tree_scenario() -> (ToolRun, u32, u32) {
         let (mut s, dir) = session();
-        let run = bash_timeout(&mut s, "sleep 30 & echo GRANDCHILD=$!; sleep 30", 1);
-        let pid: u32 = run
-            .text
-            .split("GRANDCHILD=")
-            .nth(1)
-            .and_then(|t| t.split_whitespace().next())
-            .and_then(|n| n.parse().ok())
-            .expect("grandchild pid in output");
+        let run = bash_timeout(
+            &mut s,
+            "echo SHELL=$$; sleep 30 & echo GRANDCHILD=$!; sleep 30",
+            1,
+        );
+        let parse = |tag: &str| -> u32 {
+            run.text
+                .split(tag)
+                .nth(1)
+                .and_then(|t| t.split_whitespace().next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_else(|| panic!("{tag} pid in output: {}", run.text))
+        };
+        let pid = parse("GRANDCHILD=");
+        let shell = parse("SHELL=");
         std::fs::remove_dir_all(&dir).ok();
-        (run, pid)
+        (run, pid, shell)
     }
 
     #[test]
     fn c1_timeout_kills_process_tree() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (run, _pid) = run_tree_scenario();
+        let (run, _pid, _shell) = run_tree_scenario();
         assert!(
             run.text.contains("killed: timeout or cancel"),
             "killpg(SIGTERM)->200ms->SIGKILL must be reported: {}",
@@ -412,7 +419,7 @@ mod tests {
     #[test]
     fn c2_grandchild_does_not_survive() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (_run, pid) = run_tree_scenario();
+        let (_run, pid, shell) = run_tree_scenario();
         let mut gone = false;
         for _ in 0..200 {
             if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
@@ -422,6 +429,15 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(gone, "grandchild {pid} survived the process-group kill");
+        let out = std::process::Command::new("ps")
+            .args(["-o", "pid=", "--ppid", &shell.to_string()])
+            .output()
+            .expect("ps runs");
+        assert!(
+            out.stdout.iter().all(u8::is_ascii_whitespace),
+            "ps -o pid= --ppid {shell} must be empty, got {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
     }
 
     #[test]
