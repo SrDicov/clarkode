@@ -20,6 +20,8 @@ Notas ampliadas con el comando exacto por gate. v0.4.0 queda fijado en
 - Loom NO-GO de diseno: slab single-thread; la guarda ABA se prueba de forma determinista.
 - cgroup.kill: find /sys/fs/cgroup -maxdepth 4 -name cgroup.kill -writable -> 0 rutas, exit 0 (uid 1000 sin delegacion); el test (c) se cubre con killpg(SIGTERM) -> 200 ms -> SIGKILL.
 - TLS real contra DeepSeek: no medido; el proxy SubQ es HTTP plano (hallazgo, no fallo). Metodo: SSE x100 con --base-url HTTPS real y rustls activo.
+- v0.4.0 (932704e) es un tag intermedio sin las notas completas; el release es v0.4.1 (a38d55b). No usar v0.4.0 como release.
+- Sandbox (Fase D): deniega escrituras fuera del workdir. Tools que escriban en $HOME (caches de cargo, pip, npm) fallan con EACCES. No existe --allow-home; workaround: ejecutar con HOME dentro del workdir o ampliar la allow-list de src/sandbox.rs. Documentado, no resuelto.
 
 ---
 
