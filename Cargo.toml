@@ -22,3 +22,6 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+[dev-dependencies]
+tear-pbt = { git = "https://github.com/anomalyco/tear" }

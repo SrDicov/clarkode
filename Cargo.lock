@@ -26,6 +26,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "tear-pbt",
  "webpki-roots",
 ]
 
@@ -200,6 +201,35 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "tear-pbt"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear#75c3f47dec1b02584140ee106148832420140ce3"
+dependencies = [
+ "serde_json",
+ "tear-pbt-core",
+ "tear-pbt-macros",
+]
+
+[[package]]
+name = "tear-pbt-core"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear#75c3f47dec1b02584140ee106148832420140ce3"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "tear-pbt-macros"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear#75c3f47dec1b02584140ee106148832420140ce3"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
 ]
 
 [[package]]

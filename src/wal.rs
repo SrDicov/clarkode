@@ -625,3 +625,87 @@ mod tests {
         }
     }
 }
+
+/// tear property tests: barriers over the WAL contract, not one example.
+#[cfg(test)]
+mod tear_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tear_pbt::prelude::*;
+
+    static TRIAL: AtomicU64 = AtomicU64::new(0);
+
+    fn tmpdir() -> PathBuf {
+        let n = TRIAL.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("clarkode-tear-wal-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn items(payloads: &[Vec<u8>]) -> Vec<(u8, u64, &[u8])> {
+        payloads
+            .iter()
+            .map(|p| (KIND_MSG, 7, p.as_slice()))
+            .collect()
+    }
+
+    /// Every batch appended and synced replays byte-for-byte, with LSNs
+    /// starting at 1 and strictly increasing by one: no record is rewritten,
+    /// reordered or lost.
+    #[tear_pbt::test]
+    fn wal_append_replay_roundtrip(cx: &mut PropCx, payloads: Vec<Vec<u8>>) {
+        cx.target(payloads.len() as f64, "payloads");
+        let dir = tmpdir();
+        let path = dir.join(WAL_FILE);
+        let mut w = WalWriter::open(&path).unwrap();
+        let lsns = w.append_batch(&items(&payloads)).unwrap();
+        let want: Vec<u64> = (1..=payloads.len() as u64).collect();
+        prop_assert_eq!(lsns, want);
+        w.sync().unwrap();
+        drop(w);
+        let replay = replay_wal(&path).unwrap();
+        prop_assert_eq!(replay.records.len(), payloads.len());
+        prop_assert!(!replay.truncated);
+        for (rec, p) in replay.records.iter().zip(&payloads) {
+            prop_assert_eq!(rec.header.kind, KIND_MSG);
+            prop_assert_eq!(rec.header.session_id, 7);
+            prop_assert_eq!(rec.payload.as_slice(), p.as_slice());
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Reopening a synced WAL keeps the old records byte-for-byte and the new
+    /// LSNs continue where the old ones ended: a restart never rewrites or
+    /// reuses durable history.
+    #[tear_pbt::test]
+    fn wal_reopen_preserves_prefix_and_continues_lsn(
+        cx: &mut PropCx,
+        first: Vec<Vec<u8>>,
+        more: Vec<Vec<u8>>,
+    ) {
+        cx.target((first.len() + more.len()) as f64, "records");
+        let dir = tmpdir();
+        let path = dir.join(WAL_FILE);
+        {
+            let mut w = WalWriter::open(&path).unwrap();
+            w.append_batch(&items(&first)).unwrap();
+            w.sync().unwrap();
+        }
+        let mut w = WalWriter::open(&path).unwrap();
+        let lsns = w.append_batch(&items(&more)).unwrap();
+        let base = first.len() as u64;
+        let want: Vec<u64> = (base + 1..=base + more.len() as u64).collect();
+        prop_assert_eq!(lsns, want);
+        w.sync().unwrap();
+        drop(w);
+        let replay = replay_wal(&path).unwrap();
+        let all: Vec<Vec<u8>> = first.iter().chain(&more).cloned().collect();
+        prop_assert_eq!(replay.records.len(), all.len());
+        for (rec, p) in replay.records.iter().zip(&all) {
+            prop_assert_eq!(rec.payload.as_slice(), p.as_slice());
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

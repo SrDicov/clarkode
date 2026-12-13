@@ -1,0 +1,14 @@
+# tear baseline 2026-12-13T23:08:28Z
+## cargo test
+test result: ok. 191 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 4.21s
+## cargo test --no-default-features
+test result: ok. 61 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 4.02s
+## clippy warnings
+0
+# tear post-fix 2026-12-13T23:14:04Z
+## cargo test
+test result: ok. 193 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 4.22s
+## cargo test --no-default-features
+test result: ok. 63 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 4.00s
+## tear runs=10000
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 193 filtered out; finished in 5.23s
