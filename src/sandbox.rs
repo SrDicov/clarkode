@@ -88,6 +88,17 @@ const RW_DIR: u64 = RW
     | LL_TRUNCATE
     | LL_REFER;
 
+/// Create the per-user cache dirs the sandbox grants. Landlock cannot allow a
+/// path that does not exist yet, and the child cannot create it under $HOME.
+/// Called from the parent before spawn: allocation is not pre_exec-safe.
+pub fn prepare_home() {
+    if let Some(home) = std::env::var_os("HOME") {
+        for dir in HOME_RW_DIRS {
+            let _ = std::fs::create_dir_all(std::path::Path::new(&home).join(dir));
+        }
+    }
+}
+
 fn add_home(
     ruleset: i32,
     home: &std::ffi::OsStr,

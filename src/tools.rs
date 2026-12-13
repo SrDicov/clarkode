@@ -336,6 +336,7 @@ fn run_bounded(
             Ok(())
         });
     }
+    crate::sandbox::prepare_home();
     let mut child = cmd.spawn()?;
     if let Some(stdin) = child.stdin.take()
         && let Some(bytes) = input
@@ -656,6 +657,7 @@ fn run_bash_limited(session: &mut Session, args: &[u8], fsize: u64) -> Result<To
             Ok(())
         });
     }
+    crate::sandbox::prepare_home();
     let mut child = cmd.spawn()?;
     let timeout = Duration::from_secs(a.timeout_s.unwrap_or(DEFAULT_TIMEOUT_S).min(MAX_TIMEOUT_S));
     let (status, killed) = wait_with_timeout(&mut child, timeout)?;
@@ -1034,6 +1036,7 @@ fn run_subagent(session: &mut Session, args: &[u8], ctx: Option<&ToolCtx>) -> Re
             Ok(())
         });
     }
+    crate::sandbox::prepare_home();
     let mut child = cmd.spawn()?;
     let timeout = Duration::from_secs(
         a.timeout_s

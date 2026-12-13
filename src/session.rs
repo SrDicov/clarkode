@@ -839,6 +839,21 @@ mod tests {
         p
     }
 
+    /// Reopen a dir just released by another Session: under parallel tests the
+    /// flock can linger a few ms, so retry before failing.
+    fn reopen(dir: &std::path::Path) -> Session {
+        for _ in 0..200 {
+            match Session::open(dir) {
+                Ok(s) => return s,
+                Err(e) if e.to_string().contains("locked") => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        panic!("{} stayed locked", dir.display());
+    }
+
     fn msg(role: Role, wire: &[u8]) -> StoredMessage {
         StoredMessage::simple(0, role, wire.to_vec().into_boxed_slice())
     }
@@ -871,7 +886,7 @@ mod tests {
             .unwrap();
             s.sync().unwrap();
         }
-        let s = Session::open(&dir).unwrap();
+        let s = reopen(&dir);
         assert_eq!(s.messages.len(), 3);
         assert_eq!(
             s.messages[1].reasoning.as_deref(),
@@ -1104,7 +1119,7 @@ mod tests {
         assert_eq!(s.seq, 1);
         s.append(msg(Role::User, b"dos")).unwrap();
         drop(s);
-        let s = Session::open(&dir).unwrap();
+        let s = reopen(&dir);
         assert_eq!(s.messages.len(), 1, "only the post-clear session replays");
         std::fs::remove_dir_all(&dir).ok();
     }
