@@ -12,3 +12,19 @@ test result: ok. 193 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; fi
 test result: ok. 63 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 4.00s
 ## tear runs=10000
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 193 filtered out; finished in 5.23s
+
+# tear MBT session-admin (tear-mbt, host Rust sobre el binario real)
+## plant-bug remove-locked
+FAIL shrunk 6 -> 3 steps: Create("s0"), Lock("s0"), Remove("s0")
+token tpbt1_VFBCVAEBsxiADk5zZUMDAAADAAAAAAACBQAAAAAAAwYAAAAA0W_6DA
+replay x3: identical failure
+## fixed runs
+runs 20: PASS 20/20 (280 steps)
+runs 200: PASS 200/200 (2800 steps)
+runs 1000: PASS 1000/1000 (14000 steps, 29s)
+runs 10000: PASS 10000/10000 (140000 steps)
+## record + view
+--record /tmp/tear-rec -> 14 steps, token tpbt1_VFBCVAEDrRWyGHg5Xm4OAAIDAAAAAAAAAwAAAAAAAwUAAAAAAAAFAAAAAAAABwAAAAAABwkAAAAAAAAJAAAAAAAICwAAAAAABgwAAAAAAAMNAAAAAAAHCwAAAAAAAQoAAAAAAAQIAAAAAAAABgAAAABEJJK7
+replay --twice: PASS (14 steps)
+transitions in recording: List 1, Create 5, Remove 5, Lock 2, Unlock 1
+explore: tear view --explore tear-mbt/Cargo.toml --port 7788 -> serving session-admin at http://127.0.0.1:7788/
