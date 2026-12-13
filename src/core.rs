@@ -40,7 +40,16 @@ impl fmt::Display for Error {
         match self {
             Error::Io(e) => write!(f, "io: {e}"),
             Error::Json(e) => write!(f, "json: {e}"),
-            Error::Http { status, body } => write!(f, "http {status}: {body}"),
+            Error::Http { status, body } => {
+                write!(f, "http {status}: {body}")?;
+                if matches!(status, 401 | 403) {
+                    write!(
+                        f,
+                        " (authentication failed: check the API key for the active profile; run `clarkode doctor`)"
+                    )?;
+                }
+                Ok(())
+            }
             Error::Api(m) => write!(f, "api: {m}"),
             Error::Protocol(m) => write!(f, "protocol: {m}"),
             Error::Session(m) => write!(f, "session: {m}"),
@@ -318,5 +327,19 @@ mod tests {
         assert_eq!(retry_decision(Some(429), None, false, 0), Never);
         assert_eq!(retry_decision(Some(429), None, true, MAX_ATTEMPTS), Never);
         assert_eq!(retry_decision(Some(429), Some(u64::MAX), true, 0), d(60));
+    }
+
+    #[test]
+    fn http_auth_errors_point_at_doctor() {
+        let hint = |status| {
+            Error::Http {
+                status,
+                body: "denied".into(),
+            }
+            .to_string()
+        };
+        assert!(hint(401).contains("clarkode doctor"));
+        assert!(hint(403).contains("clarkode doctor"));
+        assert!(!hint(404).contains("clarkode doctor"));
     }
 }

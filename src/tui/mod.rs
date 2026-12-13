@@ -26,8 +26,29 @@ use theme::Style;
 const MAX_DISPLAY_LINES: usize = 4000;
 /// Prompts kept for Up/Down; older ones are dropped.
 const MAX_HISTORY: usize = 1000;
+/// Command/argument suggestions live on the stack, never on the heap.
+const MAX_POPUP_ITEMS: usize = 32;
+/// Two presses of Ctrl-C or Esc within this window act as a confirm.
+const DOUBLE_PRESS: Duration = Duration::from_secs(3);
 
-const HELP: &str = "\n/help  /model <flash|pro>  /effort <none|low|high|max>  /status\n/plan [on|off|toggle]  /session [list|<nombre>|new <nombre>|rm <nombre>]  /rename [<viejo>] <nuevo>  /models  /img <ruta>\n/init  /learn <texto>  /goal [texto|off]  /permissions  /mcp [list|reload]\n/undo  /compact  /clear  /exit\natajos: Enter envía · Ctrl-C cancela · PgUp/PgDn scroll · ↑/↓ historial · Ctrl-U/W borra · Ctrl-D sale";
+const HELP: &str = "\
+/help  /keys  /model <flash|pro>  /effort <none|low|high|max>  /status
+/plan|/mode [on|off|toggle]  /session [list|new <n>|rm <n>|<n>]  /resume
+/rename [<old>] <new>  /models  /img|/image <path>
+/init  /learn <text>  /goal [<text>|off]  /permissions  /mcp [list|reload]
+/undo  /compact  /clear|/new  /exit|/quit
+type / for the palette · Tab completes · Enter sends · Ctrl-C cancels";
+
+/// Full key map. One string, printed by `/keys` (and listed by /help).
+pub const KEYS: &str = "\
+Enter sends · Shift/Alt+Enter or Ctrl-J newline · \\ + Enter newline
+/ palette · Tab completes · ↑/↓ popup, then history · Ctrl-N next
+←/→ char · Alt/ Ctrl-←/→ word · Home/End line · Ctrl-Home/End draft
+Ctrl-A/E line start/end · Ctrl-K kill to end · Ctrl-U to start
+Ctrl-W previous word · Alt-D/Alt-Del next word · Ctrl-Y pastes
+Ctrl-C clears the draft; empty twice exits · Ctrl-D delete or exit
+Esc twice clears · Ctrl-O details · Shift-Tab plan · Ctrl-T effort
+Ctrl-P model · Ctrl-L redraw · PgUp/PgDn scroll · wheel and click";
 const SCROLL_STEP: usize = 5;
 /// Bare Esc vs the start of a sequence: how long we wait for more bytes.
 const ESC_WAIT: Duration = Duration::from_millis(20);
@@ -125,6 +146,81 @@ impl Block {
     }
 }
 
+/// Stack-only suggestion list: the `/` palette is rebuilt every frame, so it
+/// must not allocate. `rank` orders exact names, prefixes and subsequences.
+#[derive(Clone, Copy)]
+struct Popup {
+    items: [(&'static str, &'static str); MAX_POPUP_ITEMS],
+    len: usize,
+}
+
+impl Popup {
+    fn empty() -> Popup {
+        Popup {
+            items: [("", ""); MAX_POPUP_ITEMS],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, item: (&'static str, &'static str)) {
+        if self.len < MAX_POPUP_ITEMS {
+            self.items[self.len] = item;
+            self.len += 1;
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn get(&self, i: usize) -> Option<(&'static str, &'static str)> {
+        (i < self.len).then(|| self.items[i])
+    }
+}
+
+/// 0 = exact (any case), 1 = prefix, 2 = letters in order, None = no match.
+fn fuzzy_rank(name: &str, frag: &[char]) -> Option<u8> {
+    if frag.is_empty() {
+        return Some(2);
+    }
+    let mut chars = name.chars();
+    let mut exact = true;
+    for f in frag {
+        match chars.next() {
+            Some(c) if c.eq_ignore_ascii_case(f) => {}
+            _ => {
+                exact = false;
+                break;
+            }
+        }
+    }
+    if exact && chars.next().is_none() {
+        return Some(0);
+    }
+    if frag.len() <= name.chars().count()
+        && name
+            .chars()
+            .zip(frag)
+            .all(|(c, f)| c.eq_ignore_ascii_case(f))
+    {
+        return Some(1);
+    }
+    let mut want = frag.iter();
+    let mut next = want.next();
+    for c in name.chars() {
+        if let Some(f) = next
+            && c.eq_ignore_ascii_case(f)
+        {
+            next = want.next();
+        }
+    }
+    next.is_none().then_some(2)
+}
+
 /// Terminals where the Kitty keyboard protocol is safe to enable. `foot` is
 /// not on the list: CSI-u is parsed if it arrives, but we do not push a mode
 /// that terminal may only half support. Env only, never a query.
@@ -209,6 +305,11 @@ pub struct Tui {
     hist_idx: Option<usize>,
     scroll: usize,
     status: String,
+    /// Last text removed by Ctrl-K/U/W; Ctrl-Y inserts it again.
+    yank: String,
+    /// First Ctrl-C / Esc press, for the confirm-on-double-press hint.
+    last_ctrl_c: Option<Instant>,
+    last_esc: Option<Instant>,
     last_usage: Option<crate::core::Usage>,
     metrics: crate::core::Metrics,
     plan: bool,
@@ -239,7 +340,10 @@ impl Tui {
             history: Vec::new(),
             hist_idx: None,
             scroll: 0,
-            status: "listo".into(),
+            status: "ready".into(),
+            yank: String::new(),
+            last_ctrl_c: None,
+            last_esc: None,
             last_usage: None,
             metrics: crate::core::Metrics::default(),
             plan: false,
@@ -294,20 +398,105 @@ impl Tui {
         self.scroll = 0;
     }
 
-    /// Commands matching what is typed so far (`/` + name, no argument yet).
-    fn popup_items(&self) -> Vec<(&'static str, &'static str)> {
-        let text: String = self.input.iter().collect();
-        let Some(frag) = text.strip_prefix('/') else {
-            return Vec::new();
-        };
-        if frag.chars().any(char::is_whitespace) {
-            return Vec::new();
+    /// Commands or first-argument suggestions for what is typed. Returned by
+    /// value on the stack: called several times per frame, never allocates.
+    fn popup(&self) -> Popup {
+        let mut p = Popup::empty();
+        if self.input.first() != Some(&'/') {
+            return p;
         }
-        COMMANDS
-            .iter()
-            .filter(|(name, _)| name.starts_with(frag))
-            .copied()
-            .collect()
+        match self.input.iter().position(|c| c.is_whitespace()) {
+            None => {
+                let frag = &self.input[1..];
+                for rank in 0..=2u8 {
+                    for (name, desc) in COMMANDS {
+                        if fuzzy_rank(name, frag) == Some(rank) {
+                            p.push((name, desc));
+                        }
+                    }
+                }
+            }
+            Some(ws) => {
+                // Suggestions cover the first argument only; a second token
+                // means the user knows what to type.
+                if self.input[ws + 1..].iter().any(|c| c.is_whitespace()) {
+                    return p;
+                }
+                let frag = &self.input[ws + 1..];
+                let cmd = &self.input[1..ws];
+                for (name, args) in ARGS {
+                    if cmd.len() != name.len() {
+                        continue;
+                    }
+                    let same = cmd.iter().enumerate().all(|(i, c)| {
+                        name.as_bytes()
+                            .get(i)
+                            .is_some_and(|b| (*b as char).eq_ignore_ascii_case(c))
+                    });
+                    if !same {
+                        continue;
+                    }
+                    for rank in 0..=2u8 {
+                        for (arg, desc) in *args {
+                            if fuzzy_rank(arg, frag) == Some(rank) {
+                                p.push((arg, desc));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        p
+    }
+
+    /// True while the palette is completing a command name, not an argument.
+    fn popup_is_command(&self) -> bool {
+        self.input.first() == Some(&'/') && !self.input.iter().any(|c| c.is_whitespace())
+    }
+
+    /// Insert the highlighted suggestion. Only runs on Tab/Enter, so the
+    /// small format! allocation is off the per-frame path.
+    fn complete_popup(&mut self) -> bool {
+        let popup = self.popup();
+        if popup.is_empty() {
+            return false;
+        }
+        let (name, _) = popup
+            .get(self.popup_sel.min(popup.len().saturating_sub(1)))
+            .unwrap_or(("", ""));
+        if self.popup_is_command() {
+            self.input = format!("/{name} ").chars().collect();
+        } else {
+            let ws = self
+                .input
+                .iter()
+                .position(|c| c.is_whitespace())
+                .unwrap_or(0);
+            let cmd: String = self.input[1..ws].iter().collect();
+            self.input = format!("/{cmd} {name} ").chars().collect();
+        }
+        self.cursor = self.input.len();
+        self.popup_sel = 0;
+        true
+    }
+
+    /// The typed token already names the highlighted suggestion, so Enter
+    /// submits instead of completing.
+    fn popup_exact(&self) -> bool {
+        let popup = self.popup();
+        let start = if self.popup_is_command() {
+            1
+        } else {
+            self.input
+                .iter()
+                .position(|c| c.is_whitespace())
+                .map(|i| i + 1)
+                .unwrap_or(self.input.len())
+        };
+        let typed = &self.input[start..];
+        popup
+            .get(self.popup_sel.min(popup.len().saturating_sub(1)))
+            .is_some_and(|(name, _)| name.chars().eq(typed.iter().copied()))
     }
 
     /// Keys typed while the turn was running: scrolling and details apply
@@ -337,7 +526,7 @@ impl Tui {
     /// Paint an image (half blocks) or its metadata card into the transcript.
     fn show_media(&mut self, path: &str, rows: usize) {
         if path.trim().is_empty() {
-            self.push_error("uso: /img <ruta>");
+            self.push_error("usage: /img <path>");
             return;
         }
         match media::preview(
@@ -515,96 +704,240 @@ impl Tui {
             AgentEvent::Metrics(m) => self.metrics = m,
             AgentEvent::TurnDone => {
                 self.commit_stream();
-                self.status = "listo".into();
+                self.status = "ready".into();
             }
         }
     }
 
+    /// Start of the logical line containing byte-position `i` (char index).
+    fn line_start_at(&self, i: usize) -> usize {
+        self.input[..i]
+            .iter()
+            .rposition(|c| *c == '\n')
+            .map(|p| p + 1)
+            .unwrap_or(0)
+    }
+
+    /// End of the logical line containing `i`, excluding the newline.
+    fn line_end_at(&self, i: usize) -> usize {
+        self.input[i..]
+            .iter()
+            .position(|c| *c == '\n')
+            .map(|p| i + p)
+            .unwrap_or(self.input.len())
+    }
+
+    /// Start of the word before the cursor, skipping whitespace first.
+    fn prev_word_start(&self) -> usize {
+        let mut i = self.cursor;
+        while i > 0 && self.input[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        while i > 0 && !self.input[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        i
+    }
+
+    /// End of the word after the cursor, skipping whitespace first.
+    fn next_word_end(&self) -> usize {
+        let n = self.input.len();
+        let mut i = self.cursor;
+        while i < n && self.input[i].is_whitespace() {
+            i += 1;
+        }
+        while i < n && !self.input[i].is_whitespace() {
+            i += 1;
+        }
+        i
+    }
+
+    /// Up/Down inside a multi-line draft, keeping the column when possible.
+    /// False means the cursor is already on the first/last line.
+    fn move_line(&mut self, up: bool) -> bool {
+        let start = self.line_start_at(self.cursor);
+        let col = self.cursor - start;
+        if up {
+            if start == 0 {
+                return false;
+            }
+            let prev = self.line_start_at(start - 1);
+            let len = (start - 1) - prev;
+            self.cursor = prev + col.min(len);
+        } else {
+            let end = self.line_end_at(self.cursor);
+            if end == self.input.len() {
+                return false;
+            }
+            let next = end + 1;
+            let len = self.line_end_at(next) - next;
+            self.cursor = next + col.min(len);
+        }
+        true
+    }
+
+    /// Remove `from..to` into the one-slot yank buffer.
+    fn kill(&mut self, from: usize, to: usize) {
+        if from < to {
+            self.yank = self.input[from..to].iter().collect();
+            self.input.drain(from..to);
+            self.cursor = from;
+            self.popup_sel = 0;
+        }
+    }
+
+    fn delete_word_before(&mut self) {
+        let start = self.prev_word_start();
+        self.kill(start, self.cursor);
+    }
+
+    fn delete_word_after(&mut self) {
+        let end = self.next_word_end();
+        self.kill(self.cursor, end);
+    }
+
+    fn history_prev(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let idx = match self.hist_idx {
+            Some(i) => i.saturating_sub(1),
+            None => self.history.len() - 1,
+        };
+        self.hist_idx = Some(idx);
+        self.input = self.history[idx].chars().collect();
+        self.cursor = self.input.len();
+    }
+
+    fn history_next(&mut self) {
+        match self.hist_idx {
+            Some(i) if i + 1 < self.history.len() => {
+                self.hist_idx = Some(i + 1);
+                self.input = self.history[i + 1].chars().collect();
+            }
+            _ => {
+                self.hist_idx = None;
+                self.input.clear();
+            }
+        }
+        self.cursor = self.input.len();
+    }
+
     pub fn handle_key(&mut self, key: Key) -> Action {
+        // An ordinary key breaks a pending double-press confirmation.
+        if !matches!(key, Key::CtrlC | Key::Esc) {
+            self.last_ctrl_c = None;
+            self.last_esc = None;
+        }
         match key {
             Key::Char(c) => {
                 self.input.insert(self.cursor, c);
                 self.cursor += 1;
+                self.popup_sel = 0;
                 Action::None
             }
-            Key::Backspace => {
-                if self.cursor > 0 {
+            Key::Backspace | Key::AltBackspace => {
+                if key == Key::AltBackspace {
+                    self.delete_word_before();
+                } else if self.cursor > 0 {
                     self.cursor -= 1;
                     self.input.remove(self.cursor);
                 }
+                self.popup_sel = 0;
                 Action::None
             }
             Key::Delete => {
                 if self.cursor < self.input.len() {
                     self.input.remove(self.cursor);
                 }
+                self.popup_sel = 0;
                 Action::None
             }
-            Key::Left => {
+            Key::Left | Key::CtrlB => {
                 self.cursor = self.cursor.saturating_sub(1);
                 Action::None
             }
-            Key::Right => {
+            Key::Right | Key::CtrlF => {
                 self.cursor = (self.cursor + 1).min(self.input.len());
                 Action::None
             }
-            Key::Home => {
+            Key::AltB | Key::CtrlLeft | Key::AltLeft => {
+                self.cursor = self.prev_word_start();
+                Action::None
+            }
+            Key::AltF | Key::CtrlRight | Key::AltRight => {
+                self.cursor = self.next_word_end();
+                Action::None
+            }
+            Key::Home | Key::CtrlA => {
+                self.cursor = self.line_start_at(self.cursor);
+                Action::None
+            }
+            Key::End | Key::CtrlE => {
+                self.cursor = self.line_end_at(self.cursor);
+                Action::None
+            }
+            Key::CtrlHome => {
                 self.cursor = 0;
                 Action::None
             }
-            Key::End => {
+            Key::CtrlEnd => {
                 self.cursor = self.input.len();
                 Action::None
             }
-            Key::CtrlU => {
-                self.input.clear();
-                self.cursor = 0;
+            Key::CtrlW => {
+                self.delete_word_before();
                 Action::None
             }
-            Key::CtrlW => {
-                while self.cursor > 0 && self.input[self.cursor - 1].is_whitespace() {
-                    self.cursor -= 1;
-                    self.input.remove(self.cursor);
-                }
-                while self.cursor > 0 && !self.input[self.cursor - 1].is_whitespace() {
-                    self.cursor -= 1;
-                    self.input.remove(self.cursor);
-                }
+            Key::AltD | Key::AltDelete => {
+                self.delete_word_after();
+                Action::None
+            }
+            Key::CtrlK => {
+                let end = self.line_end_at(self.cursor);
+                self.kill(self.cursor, end);
+                Action::None
+            }
+            Key::CtrlU => {
+                let start = self.line_start_at(self.cursor);
+                self.kill(start, self.cursor);
+                Action::None
+            }
+            Key::CtrlY => {
+                let yank = std::mem::take(&mut self.yank);
+                let n = yank.chars().count();
+                self.input.splice(self.cursor..self.cursor, yank.chars());
+                self.cursor += n;
+                self.yank = yank;
                 Action::None
             }
             Key::Up => {
-                if !self.popup_items().is_empty() {
+                if !self.popup().is_empty() {
                     self.popup_sel = self.popup_sel.saturating_sub(1);
-                    return Action::None;
-                }
-                if !self.history.is_empty() {
-                    let idx = match self.hist_idx {
-                        Some(i) => i.saturating_sub(1),
-                        None => self.history.len() - 1,
-                    };
-                    self.hist_idx = Some(idx);
-                    self.input = self.history[idx].chars().collect();
-                    self.cursor = self.input.len();
+                } else if !self.move_line(true) {
+                    if self.cursor > 0 {
+                        self.cursor = 0;
+                    } else {
+                        self.history_prev();
+                    }
                 }
                 Action::None
             }
             Key::Down => {
-                if !self.popup_items().is_empty() {
-                    self.popup_sel =
-                        (self.popup_sel + 1).min(self.popup_items().len().saturating_sub(1));
-                    return Action::None;
-                }
-                match self.hist_idx {
-                    Some(i) if i + 1 < self.history.len() => {
-                        self.hist_idx = Some(i + 1);
-                        self.input = self.history[i + 1].chars().collect();
-                    }
-                    _ => {
-                        self.hist_idx = None;
-                        self.input.clear();
+                if !self.popup().is_empty() {
+                    let n = self.popup().len();
+                    self.popup_sel = (self.popup_sel + 1).min(n.saturating_sub(1));
+                } else if !self.move_line(false) {
+                    if self.cursor < self.input.len() {
+                        self.cursor = self.input.len();
+                    } else {
+                        self.history_next();
                     }
                 }
-                self.cursor = self.input.len();
+                Action::None
+            }
+            Key::CtrlN => {
+                self.history_next();
                 Action::None
             }
             Key::PgUp => {
@@ -618,46 +951,108 @@ impl Tui {
             Key::Newline => {
                 self.input.insert(self.cursor, '\n');
                 self.cursor += 1;
+                self.popup_sel = 0;
                 Action::None
             }
             Key::Enter => {
+                // `\` + Enter inserts a newline in every terminal.
+                if self.cursor > 0 && self.input[self.cursor - 1] == '\\' {
+                    self.cursor -= 1;
+                    self.input.remove(self.cursor);
+                    self.input.insert(self.cursor, '\n');
+                    self.cursor += 1;
+                    self.popup_sel = 0;
+                    return Action::None;
+                }
+                if !self.popup().is_empty() && !self.popup_exact() {
+                    self.complete_popup();
+                    return Action::None;
+                }
                 if self.input.is_empty() {
                     Action::None
                 } else {
                     Action::Submit
                 }
             }
+            Key::Tab => {
+                self.complete_popup();
+                Action::None
+            }
+            Key::BackTab => {
+                if self.popup().is_empty() {
+                    Action::TogglePlan
+                } else {
+                    self.popup_sel = self.popup_sel.saturating_sub(1);
+                    Action::None
+                }
+            }
+            Key::CtrlT => Action::CycleEffort,
+            Key::CtrlP => {
+                if self.input.is_empty() {
+                    self.input = "/model ".chars().collect();
+                    self.cursor = self.input.len();
+                    self.popup_sel = 0;
+                }
+                Action::None
+            }
             Key::CtrlD => {
                 if self.input.is_empty() {
                     Action::Quit
                 } else {
+                    if self.cursor < self.input.len() {
+                        self.input.remove(self.cursor);
+                    }
                     Action::None
                 }
             }
             Key::CtrlC => {
-                self.input.clear();
-                self.cursor = 0;
+                if self.input.is_empty() {
+                    if self
+                        .last_ctrl_c
+                        .take()
+                        .is_some_and(|t| t.elapsed() < DOUBLE_PRESS)
+                    {
+                        return Action::Quit;
+                    }
+                    self.last_ctrl_c = Some(Instant::now());
+                    self.status = "press Ctrl-C again to exit".into();
+                } else {
+                    self.input.clear();
+                    self.cursor = 0;
+                    self.last_ctrl_c = None;
+                }
                 Action::None
             }
             Key::CtrlO => {
                 self.details = !self.details;
                 Action::None
             }
-            Key::Tab => {
-                if let Some((name, _)) = self.popup_items().get(self.popup_sel) {
-                    self.input = format!("/{name} ").chars().collect();
-                    self.cursor = self.input.len();
-                }
+            Key::CtrlL => {
+                self.status = "redrawn".into();
                 Action::None
             }
             Key::Esc => {
-                if !self.popup_items().is_empty() {
+                if !self.popup().is_empty() {
                     self.input.clear();
                     self.cursor = 0;
+                    self.last_esc = None;
+                } else if !self.input.is_empty() {
+                    if self
+                        .last_esc
+                        .take()
+                        .is_some_and(|t| t.elapsed() < DOUBLE_PRESS)
+                    {
+                        self.input.clear();
+                        self.cursor = 0;
+                        self.status = "ready".into();
+                    } else {
+                        self.last_esc = Some(Instant::now());
+                        self.status = "press Esc again to clear".into();
+                    }
                 }
                 Action::None
             }
-            Key::CtrlL | Key::CtrlZ | Key::Mouse(_) | Key::Resize => Action::None,
+            Key::CtrlZ | Key::Mouse(_) | Key::Resize => Action::None,
         }
     }
 
@@ -680,6 +1075,10 @@ pub enum Action {
     None,
     Submit,
     Quit,
+    /// Shift-Tab: flip plan (read-only) mode.
+    TogglePlan,
+    /// Ctrl-T: cycle reasoning effort.
+    CycleEffort,
 }
 
 enum In {
@@ -870,24 +1269,67 @@ impl Drop for Terminal {
 /// Every slash command with a one-line description. The parser below is the
 /// source of truth for behaviour; a test keeps this table in sync.
 pub const COMMANDS: &[(&str, &str)] = &[
-    ("help", "ayuda y atajos"),
-    ("model", "modelo: flash|pro|<nombre>"),
-    ("effort", "esfuerzo: none|low|high|max"),
-    ("plan", "modo solo lectura on|off|toggle"),
-    ("session", "list|new|rm|cambia de sesión"),
-    ("rename", "renombra la sesión actual o <viejo> <nuevo>"),
-    ("models", "modelos que anuncia el endpoint"),
-    ("img", "preview de una imagen"),
-    ("init", "crea .clarkode/config.json y AGENTS.md si faltan"),
-    ("learn", "añade una nota a AGENTS.md"),
-    ("goal", "objetivo: /goal [texto|off]"),
-    ("permissions", "perfil y permisos vigentes"),
-    ("mcp", "servidores MCP: list|reload"),
-    ("status", "estado de la sesión"),
-    ("undo", "deshace el último turno"),
-    ("compact", "compacta la historia"),
-    ("clear", "archiva y abre sesión nueva"),
-    ("exit", "sale"),
+    ("help", "help and key bindings"),
+    ("keys", "full key map"),
+    ("version", "installed version"),
+    ("model", "model: flash|pro|<name>"),
+    ("effort", "effort: none|low|high|max"),
+    ("plan", "read-only mode on|off|toggle"),
+    ("session", "list|new|rm|switch session"),
+    ("rename", "rename the current session or <old> <new>"),
+    ("models", "models the endpoint advertises"),
+    ("img", "preview an image (alias image)"),
+    (
+        "init",
+        "create .clarkode/config.json and AGENTS.md if missing",
+    ),
+    ("learn", "append a note to AGENTS.md"),
+    ("goal", "goal: /goal [<text>|off]"),
+    ("permissions", "current profile and permissions"),
+    ("mcp", "MCP servers: list|reload"),
+    ("status", "session status"),
+    ("undo", "undo the last turn"),
+    ("compact", "compact the history"),
+    ("clear", "archive and open a new session (alias new)"),
+    ("exit", "exit (alias quit)"),
+];
+
+/// First-argument suggestions for the palette. Static: no allocation.
+const ARGS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "model",
+        &[("flash", "fast and cheap"), ("pro", "more reasoning")],
+    ),
+    (
+        "effort",
+        &[
+            ("none", "no reasoning"),
+            ("low", "short reasoning"),
+            ("high", "normal reasoning"),
+            ("max", "maximum reasoning"),
+        ],
+    ),
+    (
+        "plan",
+        &[
+            ("on", "read-only"),
+            ("off", "normal access"),
+            ("toggle", "toggle"),
+        ],
+    ),
+    (
+        "session",
+        &[
+            ("list", "list sessions"),
+            ("new", "create a session"),
+            ("rm", "delete a session"),
+        ],
+    ),
+    (
+        "mcp",
+        &[("list", "servers and tools"), ("reload", "reconnect")],
+    ),
+    ("goal", &[("off", "clear the goal")]),
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -910,6 +1352,8 @@ pub enum Command {
     Goal(Option<String>),
     Permissions,
     Mcp(Option<String>),
+    Keys,
+    Version,
 }
 
 /// Pure parser: no I/O, no agent. Input is the text after the leading '/'.
@@ -922,21 +1366,23 @@ pub fn parse_command(input: &str) -> Result<Command> {
     let first = || rest.split_whitespace().next().map(str::to_string);
     Ok(match name {
         "help" | "start" => Command::Help,
+        "keys" | "keymap" => Command::Keys,
+        "version" | "about" => Command::Version,
         "model" => Command::Model(first()),
         "effort" => Command::Effort(first()),
         "status" => Command::Status,
-        "plan" => Command::Plan(if rest.is_empty() {
+        "plan" | "mode" => Command::Plan(if rest.is_empty() {
             None
         } else {
             Some(rest.to_string())
         }),
-        "session" => Command::Session(if rest.is_empty() {
+        "session" | "sessions" | "resume" => Command::Session(if rest.is_empty() {
             None
         } else {
             Some(rest.to_string())
         }),
         "models" => Command::Models,
-        "img" => Command::Img(if rest.is_empty() {
+        "img" | "image" => Command::Img(if rest.is_empty() {
             None
         } else {
             Some(rest.to_string())
@@ -969,7 +1415,7 @@ pub fn parse_command(input: &str) -> Result<Command> {
         "exit" | "quit" => Command::Exit,
         other => {
             return Err(Error::Config(format!(
-                "comando desconocido /{other}; prueba /help"
+                "unknown command /{other}; try /help"
             )));
         }
     })
@@ -1086,10 +1532,12 @@ pub fn execute_command(
 ) -> bool {
     let outcome = match cmd {
         Command::Help => Ok(HELP.to_string()),
+        Command::Keys => Ok(KEYS.to_string()),
+        Command::Version => Ok(format!("clarkode {}", crate::VERSION)),
         Command::Model(None) => Ok(format!("model: {}", host.model())),
         Command::Model(Some(m)) => crate::parse_model(&m).and_then(|m| {
             host.set_model(&m)?;
-            Ok(format!("model: {m} (la caché del servidor es por modelo)"))
+            Ok(format!("model: {m} (server cache is per model)"))
         }),
         Command::Effort(None) => Ok(format!("effort: {}", host.effort().as_str())),
         Command::Effort(Some(e)) => match Effort::parse(&e) {
@@ -1127,7 +1575,7 @@ pub fn execute_command(
             Some(rest) if rest.starts_with("new ") => host.new_session(rest[4..].trim()),
             Some(rest) if rest.starts_with("rm ") => host.remove_session(rest[3..].trim()),
             Some(rest) if rest == "new" || rest == "rm" => {
-                Err(Error::Config(format!("uso: /session {rest} <nombre>")))
+                Err(Error::Config(format!("usage: /session {rest} <name>")))
             }
             Some(name) => host.switch_session(Some(name)),
         },
@@ -1137,20 +1585,20 @@ pub fn execute_command(
                 (Some(new), None, None) => host.rename_current(new),
                 (Some(old), Some(new), None) => host.rename_session(old, new),
                 _ => Err(Error::Config(
-                    "uso: /rename <nuevo> | /rename <viejo> <nuevo>".into(),
+                    "usage: /rename <new> | /rename <old> <new>".into(),
                 )),
             }
         }
         Command::Clear => host
             .clear()
-            .map(|p| format!("sesión limpiada; log archivado en {p}")),
+            .map(|p| format!("session cleared; log archived at {p}")),
         Command::Compact => host.compact().map(|n| match n {
-            0 => "nada que compactar".to_string(),
-            n => format!("compactado: {n} mensajes antiguos eliminados"),
+            0 => "nothing to compact".to_string(),
+            n => format!("compacted: {n} old messages removed"),
         }),
         Command::Undo => host.undo().map(|n| match n {
-            0 => "nada que deshacer".to_string(),
-            n => format!("deshecho el último turno: {n} mensajes eliminados"),
+            0 => "nothing to undo".to_string(),
+            n => format!("undid the last turn: {n} messages removed"),
         }),
         Command::Init => host.init_project(),
         Command::Permissions => Ok(host.permissions_report()),
@@ -1158,10 +1606,10 @@ pub fn execute_command(
             None | Some("list") => Ok(host.mcp_list()),
             Some("reload") => host.mcp_reload(),
             Some(other) => Err(Error::Config(format!(
-                "uso: /mcp list|reload (recibido: {other})"
+                "usage: /mcp list|reload (got: {other})"
             ))),
         },
-        Command::Learn(None) => Err(Error::Config("uso: /learn <texto>".into())),
+        Command::Learn(None) => Err(Error::Config("usage: /learn <text>".into())),
         Command::Learn(Some(fact)) => host.learn(&fact),
         Command::Goal(None) => Ok(host.goal_text()),
         Command::Goal(Some(g)) => {
@@ -1201,7 +1649,7 @@ pub fn run(agent: &mut Agent) -> Result<()> {
     );
     tui.push_line_styled(
         Style::Dim,
-        " Enter envía · Ctrl-J nueva línea · / comandos (Tab completa) · PgUp/PgDn scroll · ratón: rueda y clic · Ctrl-D sale",
+        " Enter sends · \\+Enter or Ctrl-J newline · / commands (Tab) · ↑/↓ history · Shift-Tab plan · Ctrl-T effort · Ctrl-C clears/2× exits",
     );
 
     loop {
@@ -1224,6 +1672,21 @@ pub fn run(agent: &mut Agent) -> Result<()> {
         match tui.handle_key(key) {
             Action::Quit => return Ok(()),
             Action::None => {}
+            Action::TogglePlan => {
+                let on = !agent.plan_mode();
+                agent.set_plan_mode(on);
+                tui.set_plan(on);
+                tui.status = if on {
+                    "plan ON · solo lectura".into()
+                } else {
+                    "plan OFF".into()
+                };
+            }
+            Action::CycleEffort => {
+                let next = agent.effort().cycle();
+                agent.set_effort(next);
+                tui.status = format!("effort: {}", next.as_str());
+            }
             Action::Submit => {
                 let prompt = tui.take_prompt();
                 tui.push_line_styled(Style::User, format!("› {prompt}"));
@@ -1251,7 +1714,7 @@ pub fn run(agent: &mut Agent) -> Result<()> {
                     }
                     continue;
                 }
-                tui.status = "generando…".into();
+                tui.status = "generating…".into();
                 tui.draw(&mut term)?;
                 let mut last = Instant::now() - FRAME_INTERVAL;
                 let mut sink = |ev: AgentEvent<'_>| {
@@ -1291,7 +1754,7 @@ pub fn run(agent: &mut Agent) -> Result<()> {
                         tui.push_error(format!("· error: {e}"));
                     }
                 }
-                tui.status = "listo".into();
+                tui.status = "ready".into();
             }
         }
     }
@@ -1343,6 +1806,12 @@ mod tests {
         t.handle_key(Key::Backspace);
         assert_eq!(t.input.iter().collect::<String>(), "hoa");
         t.handle_key(Key::CtrlU);
+        assert_eq!(
+            t.input.iter().collect::<String>(),
+            "a",
+            "Ctrl-U kills to the start of the line"
+        );
+        t.handle_key(Key::CtrlK);
         assert!(t.input.is_empty());
         assert_eq!(
             t.handle_key(Key::Enter),
@@ -1351,9 +1820,13 @@ mod tests {
         );
         t.handle_key(Key::Char('x'));
         assert_eq!(t.handle_key(Key::Enter), Action::Submit);
-        assert_eq!(t.take_prompt(), "x");
+        t.take_prompt();
         t.handle_key(Key::Up);
         assert_eq!(t.input.iter().collect::<String>(), "x");
+        t.handle_key(Key::Up);
+        assert_eq!(t.cursor, 0, "Up again moves to the start of the draft");
+        t.handle_key(Key::Down);
+        assert_eq!(t.cursor, t.input.len(), "Down moves to the end first");
         t.handle_key(Key::Down);
         assert!(t.input.is_empty());
         assert_eq!(t.handle_key(Key::CtrlD), Action::Quit);
@@ -1629,7 +2102,7 @@ mod tests {
         assert!(
             t.display.back().unwrap().lines[0].spans[0]
                 .text
-                .contains("uso:")
+                .contains("usage:")
         );
     }
 
@@ -1639,7 +2112,12 @@ mod tests {
         let big = "linea\n".repeat(10);
         t.insert_paste(&big);
         assert_eq!(t.input.len(), 1, "one sentinel char");
-        let shown = t.composer_rows(40).join("\n");
+        let shown = t
+            .composer_rows(40)
+            .iter()
+            .map(joined)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(shown.contains("[pasted 10 lines]"), "{shown}");
         t.handle_key(Key::Backspace);
         assert!(t.input.is_empty(), "one backspace removes the paste");
@@ -1663,16 +2141,36 @@ mod tests {
     fn popup_filters_and_completes() {
         let mut t = Tui::new("h".into());
         t.handle_key(Key::Char('/'));
-        assert!(t.popup_items().len() >= 5, "every command on a bare /");
+        assert!(t.popup().len() >= 5, "every command on a bare /");
         for c in "pla".chars() {
             t.handle_key(Key::Char(c));
         }
-        let items = t.popup_items();
-        assert_eq!(items.len(), 1, "{items:?}");
-        assert_eq!(items[0].0, "plan");
+        let popup = t.popup();
+        assert_eq!(popup.len(), 1);
+        assert_eq!(popup.get(0).unwrap().0, "plan");
         t.handle_key(Key::Tab);
         assert_eq!(t.input.iter().collect::<String>(), "/plan ");
-        assert!(t.popup_items().is_empty(), "an argument hides the popup");
+        assert_eq!(t.popup().len(), 3, "argument suggestions appear");
+        assert_eq!(t.popup().get(0).unwrap().0, "on");
+        // A fragment longer than any command matches nothing.
+        for c in "xxxxxxxx".chars() {
+            t.handle_key(Key::Char(c));
+        }
+        assert!(t.popup().is_empty());
+        // Fuzzy: letters in order, exact names first.
+        let mut t = Tui::new("h".into());
+        for c in "/mdl".chars() {
+            t.handle_key(Key::Char(c));
+        }
+        assert_eq!(t.popup().get(0).unwrap().0, "model");
+        for c in " flash".chars() {
+            t.handle_key(Key::Char(c));
+        }
+        assert_eq!(
+            t.handle_key(Key::Enter),
+            Action::Submit,
+            "an exact argument submits"
+        );
         // Escape clears an open popup line.
         let mut t = Tui::new("h".into());
         for c in "/he".chars() {
@@ -1687,6 +2185,54 @@ mod tests {
                 "table lists unparsable /{name}"
             );
         }
+    }
+
+    #[test]
+    fn editor_moves_by_line_and_word_and_yank() {
+        let mut t = Tui::new("h".into());
+        t.insert_text("uno dos\ncuatro");
+        // Ctrl-A/E act on the current line, not the whole draft.
+        t.handle_key(Key::CtrlA);
+        assert_eq!(t.cursor, 8);
+        t.handle_key(Key::CtrlE);
+        assert_eq!(t.cursor, 14);
+        t.handle_key(Key::Up);
+        assert_eq!(t.cursor, 6, "column 6 on the first line");
+        t.handle_key(Key::Home);
+        assert_eq!(t.cursor, 0);
+        t.handle_key(Key::AltF);
+        assert_eq!(t.cursor, 3);
+        t.handle_key(Key::CtrlK);
+        assert_eq!(t.input.iter().collect::<String>(), "uno\ncuatro");
+        t.handle_key(Key::CtrlY);
+        assert_eq!(t.input.iter().collect::<String>(), "uno dos\ncuatro");
+        t.handle_key(Key::CtrlZ);
+        assert_eq!(t.cursor, 7, "Ctrl-Z is not undo");
+        // Word deletion and yank on a single line.
+        let mut t = Tui::new("h".into());
+        t.insert_text("uno dos");
+        t.handle_key(Key::CtrlW);
+        assert_eq!(t.input.iter().collect::<String>(), "uno ");
+        t.handle_key(Key::CtrlY);
+        assert_eq!(t.input.iter().collect::<String>(), "uno dos");
+    }
+
+    #[test]
+    fn ctrl_c_and_esc_need_a_second_press() {
+        let mut t = Tui::new("h".into());
+        t.insert_text("borrador");
+        assert_eq!(t.handle_key(Key::CtrlC), Action::None);
+        assert!(t.input.is_empty(), "first Ctrl-C clears the draft");
+        assert_eq!(t.handle_key(Key::CtrlC), Action::None);
+        assert_eq!(t.handle_key(Key::CtrlC), Action::Quit);
+        let mut t = Tui::new("h".into());
+        t.insert_text("borrador");
+        assert_eq!(t.handle_key(Key::Esc), Action::None);
+        assert!(!t.input.is_empty(), "one Esc keeps the draft");
+        assert_eq!(t.handle_key(Key::Esc), Action::None);
+        assert!(t.input.is_empty());
+        assert_eq!(t.handle_key(Key::BackTab), Action::TogglePlan);
+        assert_eq!(t.handle_key(Key::CtrlT), Action::CycleEffort);
     }
 
     #[test]
@@ -1746,7 +2292,7 @@ mod tests {
         assert!(joined(&t.display.back().unwrap().lines[0]).contains("[copy]"));
         // 10 rows, one 2-line block: header is row 7.
         t.on_mouse(mouse(MouseButton::Left, 1, 7), 10, 40);
-        assert!(t.status.contains("copiado"), "{}", t.status);
+        assert!(t.status.contains("copied"), "{}", t.status);
     }
 
     #[test]
@@ -1820,7 +2366,7 @@ mod tests {
             "{:?}",
             t.display
         );
-        assert_eq!(t.status, "listo");
+        assert_eq!(t.status, "ready");
     }
 
     struct Fake {
@@ -1868,10 +2414,10 @@ mod tests {
             self.plan = on;
         }
         fn models(&self) -> Result<String> {
-            Ok("modelos:\n* deepseek-flash · ctx 1.0M · tools".into())
+            Ok("models:\n* deepseek-flash · ctx 1.0M · tools".into())
         }
         fn session_list(&self) -> Result<String> {
-            Ok("sesiones:\n  default [actual]\n  otra [locked]".into())
+            Ok("sessions:\n  default [current]\n  otra [locked]".into())
         }
         fn switch_session(&mut self, name: Option<&str>) -> Result<String> {
             if name == Some("ocupada") {
@@ -1879,22 +2425,22 @@ mod tests {
                     "ocupada is locked by another process".into(),
                 ));
             }
-            Ok(format!("sesión: {}", name.unwrap_or("default")))
+            Ok(format!("session: {}", name.unwrap_or("default")))
         }
         fn new_session(&mut self, name: &str) -> Result<String> {
-            Ok(format!("sesión nueva: {name}"))
+            Ok(format!("new session: {name}"))
         }
         fn rename_session(&mut self, old: &str, new: &str) -> Result<String> {
-            Ok(format!("sesión {old} renombrada a {new}"))
+            Ok(format!("session {old} renamed to {new}"))
         }
         fn rename_current(&mut self, new: &str) -> Result<String> {
-            Ok(format!("sesión actual renombrada a {new}"))
+            Ok(format!("current session renamed to {new}"))
         }
         fn remove_session(&mut self, name: &str) -> Result<String> {
             if name == "actual" {
                 return Err(Error::Config("cannot remove the active session".into()));
             }
-            Ok(format!("sesión {name} eliminada"))
+            Ok(format!("session {name} deleted"))
         }
         fn clear(&mut self) -> Result<String> {
             self.cleared = true;
@@ -1911,27 +2457,27 @@ mod tests {
         }
         fn learn(&mut self, fact: &str) -> Result<String> {
             if fact.trim().is_empty() {
-                return Err(Error::Config("uso: /learn <texto>".into()));
+                return Err(Error::Config("usage: /learn <text>".into()));
             }
             Ok(format!("aprendido en AGENTS.md: {fact}"))
         }
         fn goal_text(&self) -> String {
-            "sin objetivo (fake)".into()
+            "no goal (fake)".into()
         }
         fn set_goal(&mut self, goal: Option<&str>) -> Result<String> {
             Ok(match goal {
                 Some(g) => format!("goal: {g} (fake)"),
-                None => "goal eliminado (fake)".into(),
+                None => "goal cleared (fake)".into(),
             })
         }
         fn permissions_report(&self) -> String {
-            "perfil: default\npermisos: (fake)".into()
+            "profile: default\npermissions: (fake)".into()
         }
         fn mcp_list(&self) -> String {
-            "mcp: sin servidores (fake)".into()
+            "mcp: no servers (fake)".into()
         }
         fn mcp_reload(&mut self) -> Result<String> {
-            Ok("mcp recargado (fake)".into())
+            Ok("mcp reloaded (fake)".into())
         }
     }
 
@@ -2028,11 +2574,11 @@ mod tests {
         assert!(out.contains("status deepseek-v4-pro low"));
         let (_, out) = run_cmd("clear", &mut host);
         assert!(host.cleared);
-        assert!(out.contains("archivado"));
+        assert!(out.contains("archived"));
         let (_, out) = run_cmd("compact", &mut host);
-        assert!(out.contains("compactado: 2"));
+        assert!(out.contains("compacted: 2"));
         let (_, out) = run_cmd("undo", &mut host);
-        assert!(out.contains("deshecho"));
+        assert!(out.contains("undid"));
 
         let (_, out) = run_cmd("plan", &mut host);
         assert!(out.contains("ON"), "{out}");
@@ -2044,44 +2590,44 @@ mod tests {
         let (_, out) = run_cmd("session", &mut host);
         assert!(out.contains("[locked]"), "{out}");
         let (_, out) = run_cmd("session trabajo", &mut host);
-        assert!(out.contains("sesión: trabajo"), "{out}");
+        assert!(out.contains("session: trabajo"), "{out}");
         let (_, out) = run_cmd("session new otro", &mut host);
-        assert!(out.contains("sesión nueva: otro"), "{out}");
+        assert!(out.contains("new session: otro"), "{out}");
 
         let (_, out) = run_cmd("models", &mut host);
         assert!(out.contains("deepseek-flash"), "{out}");
         let (_, out) = run_cmd("rename vieja nueva", &mut host);
-        assert!(out.contains("renombrada a nueva"), "{out}");
+        assert!(out.contains("renamed to nueva"), "{out}");
         let (_, out) = run_cmd("rename trabajo", &mut host);
-        assert!(out.contains("actual renombrada a trabajo"), "{out}");
+        assert!(out.contains("current session renamed to trabajo"), "{out}");
         let (_, out) = run_cmd("session rm vieja", &mut host);
-        assert!(out.contains("eliminada"), "{out}");
+        assert!(out.contains("deleted"), "{out}");
         let (_, out) = run_cmd("session rm actual", &mut host);
         assert!(out.contains("active session"), "{out}");
         let (_, out) = run_cmd("session rm", &mut host);
-        assert!(out.contains("uso: /session rm"), "{out}");
+        assert!(out.contains("usage: /session rm"), "{out}");
         let (_, out) = run_cmd("rename activa x", &mut host);
-        assert!(out.contains("renombrada a x"), "{out}");
+        assert!(out.contains("renamed to x"), "{out}");
         let (_, out) = run_cmd("init", &mut host);
         assert!(out.contains("init: fake"), "{out}");
         let (_, out) = run_cmd("permissions", &mut host);
-        assert!(out.contains("perfil: default"), "{out}");
+        assert!(out.contains("profile: default"), "{out}");
         let (_, out) = run_cmd("learn", &mut host);
-        assert!(out.contains("uso: /learn"), "{out}");
+        assert!(out.contains("usage: /learn"), "{out}");
         let (_, out) = run_cmd("learn usar tabs", &mut host);
         assert!(out.contains("usar tabs"), "{out}");
         let (_, out) = run_cmd("goal", &mut host);
-        assert!(out.contains("sin objetivo"), "{out}");
+        assert!(out.contains("no goal"), "{out}");
         let (_, out) = run_cmd("goal terminar Fase 1", &mut host);
         assert!(out.contains("goal: terminar Fase 1"), "{out}");
         let (_, out) = run_cmd("goal off", &mut host);
-        assert!(out.contains("goal eliminado"), "{out}");
+        assert!(out.contains("goal cleared"), "{out}");
         let (_, out) = run_cmd("mcp", &mut host);
         assert!(out.contains("mcp:"), "{out}");
         let (_, out) = run_cmd("mcp list", &mut host);
-        assert!(out.contains("sin servidores"), "{out}");
+        assert!(out.contains("no servers"), "{out}");
         let (_, out) = run_cmd("mcp reload", &mut host);
-        assert!(out.contains("recargado"), "{out}");
+        assert!(out.contains("reloaded"), "{out}");
         let (_, out) = run_cmd("mcp foo", &mut host);
         assert!(out.contains("/mcp"), "{out}");
     }

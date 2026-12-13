@@ -129,25 +129,118 @@ fn main() {
 fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("--version" | "-V") => {
+        Some("--version" | "-V" | "version") => {
             println!("clarkode {VERSION}");
             Ok(())
         }
+        Some("--help" | "-h" | "help") => help_cmd(args.get(1).map(String::as_str)),
         Some("migrate") => migrate_cmd(&args[1..]),
         Some("local") => local_mode(),
         Some("doctor") => doctor_cmd(&args[1..]),
+        Some("setup") => setup_cmd(&args[1..]),
         Some("models") => models_cmd(&args[1..]),
+        Some("sessions") => sessions_cmd(&args[1..]),
+        Some("resume") => resume_cmd(&args[1..]),
+        Some("mcp") => mcp_cmd(&args[1..]),
         Some("bot") => bot_cmd(&args[1..]),
         Some("tui") => tui_cmd(&args[1..]),
         Some("ask") => ask_cmd(&args[1..]),
+        // Bare flags open the TUI, like `fx --model …`.
+        Some(first) if first.starts_with('-') => tui_cmd(&args),
         None => default_mode(),
         Some(other) => Err(Error::Config(format!(
-            "unknown command {other}; use: clarkode [ask <prompt> | local | --version]"
+            "unknown command {other}; try: clarkode help"
         ))),
     }
 }
 
-#[cfg(feature = "tls")]
+/// Concise CLI help. Each topic is a static string: no formatting table.
+fn help_cmd(topic: Option<&str>) -> Result<()> {
+    match topic {
+        Some("ask") => println!(concat!(
+            "clarkode ask [flags] <prompt>\n",
+            "\n  One answer and exit. Flags: -m/--model, -e/--effort, -s/--session,\n",
+            "  --image <path>, --base-url <url>, --profile <n>, --system-file <path>, --yolo.\n",
+            "  stdin: clarkode ask \"summarize\" < file.txt",
+        )),
+        Some("tui" | "resume") => println!(concat!(
+            "clarkode [tui] [flags]\n",
+            "\n  Open the TUI. Flags: -m/--model, -e/--effort, -s/--session <n>,\n",
+            "  --base-url <url>, --profile <n>, --system-file <path>, --yolo.\n",
+            "  clarkode resume <session> [flags]  resume a saved session.\n",
+            "  clarkode --model pro --effort max  also opens the TUI.",
+        )),
+        Some("sessions") => println!(concat!(
+            "clarkode sessions            list sessions and their size\n",
+            "  clarkode sessions rm <n>      delete a session (not the active one)",
+        )),
+        Some("mcp") => println!(concat!(
+            "clarkode mcp [list]          connect and list global MCP servers\n",
+            "  clarkode mcp reload          reconnect (same as list, bypass cache)",
+        )),
+        Some("models") => println!(concat!(
+            "clarkode models [--base-url <url>] [--profile <n>]\n",
+            "  List the models the endpoint advertises.",
+        )),
+        Some("doctor") => println!(concat!(
+            "clarkode doctor [--base-url <url>] [--model <m>] [--profile <n>]\n",
+            "  Check config, API key and connectivity.",
+        )),
+        Some("setup") => println!(concat!(
+            "clarkode setup [--base-url <url>] [--model <m>] [--profile <n>]\n",
+            "  First run: write the global config with one profile.\n",
+            "  It never stores the key: export DEEPSEEK_API_KEY=... afterwards.",
+        )),
+        Some("migrate") => println!(concat!(
+            "clarkode migrate --from-jsonl [--session <dir>]\n",
+            "  Migrate a frozen events.jsonl to the WAL store.",
+        )),
+        Some("bot") => println!(concat!(
+            "clarkode bot [telegram|discord|whatsapp] [--profile <n>] [--yolo]\n",
+            "  Telegram/Discord/WhatsApp use their allowlist as the security boundary.",
+        )),
+        Some("local") => println!(concat!(
+            "clarkode local\n",
+            "  Offline mode: tools over JSONL on stdin/stdout (build without the tls feature).",
+        )),
+        Some("keys" | "shortcuts") => {
+            #[cfg(feature = "tls")]
+            println!("{}", tui::KEYS);
+            #[cfg(not(feature = "tls"))]
+            println!("key bindings are shown in builds with the tls feature");
+        }
+        Some(other) => {
+            return Err(Error::Config(format!(
+                "no help for {other}; topics: ask tui resume sessions mcp models doctor setup migrate bot local keys"
+            )));
+        }
+        None => {
+            println!("clarkode {} — minimal DeepSeek agent", VERSION);
+            println!(concat!(
+                "\nUSAGE\n",
+                "\n  clarkode [flags]                 open the TUI\n",
+                "  clarkode ask [flags] <prompt>    one answer and exit\n",
+                "  clarkode resume <session>        resume a session\n",
+                "  clarkode sessions [rm <n>]       list or delete sessions\n",
+                "  clarkode models                  endpoint models\n",
+                "  clarkode mcp [list|reload]       MCP servers\n",
+                "  clarkode doctor                  config, API key and connectivity\n",
+                "  clarkode setup                   first-run global config\n",
+                "  clarkode migrate --from-jsonl    migrate to the WAL store\n",
+                "  clarkode bot [platform]          chat bots\n",
+                "  clarkode local                   tools over JSONL, offline\n",
+                "  clarkode help <topic>            help for one command\n",
+                "\nGLOBAL FLAGS\n",
+                "\n  -m, --model <m>   -e, --effort <none|low|high|max>\n",
+                "  -s, --session <n> --base-url <url>  --profile <n>\n",
+                "  --system-file <path>  --yolo  -h, --help  -V, --version\n",
+                "\nInside the TUI: /help for commands, /keys for key bindings.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_session_name(name: &str) -> Result<()> {
     let ok = !name.is_empty()
         && name != "."
@@ -164,6 +257,22 @@ fn validate_session_name(name: &str) -> Result<()> {
     }
 }
 
+fn session_dirs() -> Vec<(String, PathBuf)> {
+    let mut rows = vec![("default".to_string(), session_dir(None))];
+    let root = sessions_root();
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                && let Some(name) = entry.file_name().to_str()
+            {
+                rows.push((name.to_string(), entry.path()));
+            }
+        }
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows
+}
+
 fn session_dir(name: Option<&str>) -> PathBuf {
     if let Some(dir) = std::env::var_os("CLARKODE_SESSION") {
         return PathBuf::from(dir);
@@ -176,6 +285,80 @@ fn session_dir(name: Option<&str>) -> PathBuf {
 
 fn named_session_dir(name: &str) -> PathBuf {
     sessions_root().join(name)
+}
+
+/// `clarkode sessions [rm <n>]`: filesystem only, no API key needed.
+fn sessions_cmd(args: &[String]) -> Result<()> {
+    let mut rm: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "rm" | "--rm" => {
+                i += 1;
+                let Some(name) = args.get(i) else {
+                    return Err(Error::Config("sessions rm needs a session name".into()));
+                };
+                rm = Some(name);
+            }
+            other => {
+                return Err(Error::Config(format!(
+                    "unexpected sessions argument {other}; use: clarkode sessions [rm <n>]"
+                )));
+            }
+        }
+        i += 1;
+    }
+    if let Some(name) = rm {
+        validate_session_name(name)?;
+        let dir = named_session_dir(name);
+        if !dir.is_dir() {
+            return Err(Error::Session(format!("no such session {name}")));
+        }
+        crate::session::remove_session(&dir)?;
+        println!("session {name} deleted");
+        return Ok(());
+    }
+    let current = std::fs::canonicalize(session_dir(None)).ok();
+    println!("sesiones en {}", sessions_root().display());
+    for (name, dir) in session_dirs() {
+        let is_current = current.is_some() && std::fs::canonicalize(&dir).ok() == current;
+        let tag = if is_current {
+            " [current]"
+        } else if crate::session::lock_is_held(&dir) {
+            " [locked]"
+        } else {
+            ""
+        };
+        let info = crate::session::session_info(&dir);
+        let title = info
+            .title
+            .as_deref()
+            .map(|t| format!(" · {t}"))
+            .unwrap_or_default();
+        println!(
+            "  {name}{tag}{title} · {} msgs · {:.1} KiB · ${:.4}",
+            info.msgs,
+            info.size as f64 / 1024.0,
+            info.cost_usd
+        );
+    }
+    println!("\nclarkode resume <n> · clarkode sessions rm <n>");
+    Ok(())
+}
+
+/// `clarkode resume <n> [flags]`: sugar for `tui --session <n>`.
+fn resume_cmd(args: &[String]) -> Result<()> {
+    let (name, rest) = match args.first() {
+        Some(first) if !first.starts_with('-') => (Some(first.as_str()), &args[1..]),
+        _ => (None, args),
+    };
+    let mut forwarded: Vec<String> = Vec::with_capacity(rest.len() + 2);
+    if let Some(name) = name {
+        forwarded.push("--session".into());
+        forwarded.push(name.to_string());
+    }
+    forwarded.extend(rest.iter().cloned());
+    tui_cmd(&forwarded)
 }
 
 // ---------------------------------------------------------------------------
@@ -343,9 +526,19 @@ fn parse_flags(args: &[String], allowed: &[&str]) -> Result<CliArgs> {
     let mut out = CliArgs::default();
     let mut i = 0;
     while i < args.len() {
-        let flag = args[i].as_str();
+        // Short aliases are the ones fx users type; the allowed list stays long.
+        let raw = args[i].as_str();
+        let flag = match raw {
+            "-m" => "--model",
+            "-e" => "--effort",
+            "-s" => "--session",
+            "-f" => "--system-file",
+            "-p" => "--profile",
+            "-y" => "--yolo",
+            other => other,
+        };
         if !flag.starts_with("--") {
-            out.words.push(flag.to_string());
+            out.words.push(raw.to_string());
             i += 1;
             continue;
         }
@@ -704,8 +897,9 @@ impl Agent {
             .as_deref()
             .unwrap_or("DEEPSEEK_API_KEY")
             .to_string();
-        let api_key = std::env::var(&api_key_env)
-            .map_err(|_| Error::Config(format!("{api_key_env} is not set")))?;
+        let api_key = std::env::var(&api_key_env).map_err(|_| {
+            Error::Config(format!("{api_key_env} is not set; run `clarkode doctor`"))
+        })?;
         let url = base_url
             .map(str::to_string)
             .or_else(|| prof.base_url.clone())
@@ -864,6 +1058,15 @@ impl Agent {
         }
     }
 
+    /// `deny` is a user rule: neither `--yolo` nor an "always" answer overrides it.
+    fn permission_outcome(decision: config::Decision, yolo: bool) -> config::Decision {
+        match decision {
+            config::Decision::Deny => config::Decision::Deny,
+            _ if yolo => config::Decision::Allow,
+            d => d,
+        }
+    }
+
     /// Some(run) = this call must be refused (deny, or ask unanswered).
     fn permission_denied(
         &mut self,
@@ -871,15 +1074,12 @@ impl Agent {
         args: &[u8],
         sink: &mut dyn FnMut(AgentEvent<'_>),
     ) -> Option<tools::ToolRun> {
-        if self.yolo {
-            return None;
-        }
         let subject = tools::subject(tool, args);
-        match self.permissions.decision(tool, &subject) {
+        match Self::permission_outcome(self.permissions.decision(tool, &subject), self.yolo) {
             config::Decision::Allow => None,
             config::Decision::Deny => Some(tools::ToolRun {
                 ok: false,
-                text: format!("error: permission denied for {tool} {subject} (deny en config)"),
+                text: format!("error: permission denied for {tool} {subject} (deny in config)"),
             }),
             config::Decision::Ask => {
                 if !self.interactive {
@@ -901,7 +1101,7 @@ impl Agent {
                     }
                     No => Some(tools::ToolRun {
                         ok: false,
-                        text: format!("error: permiso rechazado para {tool} {subject}"),
+                        text: format!("error: permission rejected for {tool} {subject}"),
                     }),
                 }
             }
@@ -910,16 +1110,16 @@ impl Agent {
 
     fn permissions_report(&self) -> String {
         let mut out = format!(
-            "perfil: {}\n{}",
+            "profile: {}\n{}",
             self.profile_name,
             self.permissions.report()
         );
         if self.yolo {
-            out.push_str("\n  --yolo: activo (todo allow)");
+            out.push_str("\n  --yolo: activo (salta ask; deny sigue activo)");
         }
         if self.ignored_project_executables > 0 {
             out.push_str(&format!(
-                "\n  ejecutables de proyecto ignorados (hooks/plugins/mcp de .clarkode/config.json): {}",
+                "\n  ignored project executables (hooks/plugins/mcp from .clarkode/config.json): {}",
                 self.ignored_project_executables
             ));
         }
@@ -969,7 +1169,7 @@ impl Agent {
     fn goal_text(&self) -> String {
         self.goal
             .clone()
-            .unwrap_or_else(|| "sin objetivo (usa /goal <texto>)".into())
+            .unwrap_or_else(|| "no goal (use /goal <text>)".into())
     }
 
     fn set_goal(&mut self, goal: Option<&str>) -> Result<String> {
@@ -989,7 +1189,7 @@ impl Agent {
 
     fn init_project(&mut self) -> Result<String> {
         let mut s = config::init_project()?;
-        s.push_str(" (reinicia para recargar perfil/permisos)");
+        s.push_str(" (restart to reload profile/permissions)");
         Ok(s)
     }
 
@@ -1008,7 +1208,7 @@ impl Agent {
     fn models(&self) -> Result<String> {
         let models = fetch_models(&self.base, &self.api_key)?;
         let mut out = format!(
-            "modelos en {}://{}:{}{}:",
+            "models at {}://{}:{}{}:",
             self.base.scheme(),
             self.base.host,
             self.base.port,
@@ -1022,19 +1222,7 @@ impl Agent {
     }
 
     fn session_rows(&self) -> Vec<(String, std::path::PathBuf)> {
-        let mut rows = vec![("default".to_string(), session_dir(None))];
-        let root = sessions_root();
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
-                    && let Some(name) = entry.file_name().to_str()
-                {
-                    rows.push((name.to_string(), entry.path()));
-                }
-            }
-        }
-        rows.sort_by(|a, b| a.0.cmp(&b.0));
-        rows
+        session_dirs()
     }
 
     fn session_list(&self) -> Result<String> {
@@ -1043,7 +1231,7 @@ impl Agent {
         for (name, dir) in self.session_rows() {
             let is_current = current.is_some() && std::fs::canonicalize(&dir).ok() == current;
             let tag = if is_current {
-                " [actual]"
+                " [current]"
             } else if crate::session::lock_is_held(&dir) {
                 " [locked]"
             } else {
@@ -1062,7 +1250,7 @@ impl Agent {
                 info.cost_usd
             ));
         }
-        out.push_str("\n/ session <nombre> cambia \u{00b7} /session new <n> crea \u{00b7} /session rm <n> borra \u{00b7} /rename <nuevo> renombra la actual");
+        out.push_str("\n/ session <name> switches \u{00b7} /session new <n> creates \u{00b7} /session rm <n> deletes \u{00b7} /rename <new> renames the current one");
         Ok(out)
     }
 
@@ -1079,7 +1267,7 @@ impl Agent {
             return Err(Error::Session(format!("no such session {name}")));
         }
         crate::session::remove_session(&dir)?;
-        Ok(format!("sesión {name} eliminada"))
+        Ok(format!("session {name} deleted"))
     }
 
     fn switch_session(&mut self, name: Option<&str>) -> Result<String> {
@@ -1093,11 +1281,11 @@ impl Agent {
         let label = name.unwrap_or("default");
         let current = std::fs::canonicalize(&self.session.dir).ok();
         if current.is_some() && std::fs::canonicalize(&target).ok() == current {
-            return Ok(format!("ya estás en la sesión {label}"));
+            return Ok(format!("already in session {label}"));
         }
         self.session = Session::open(&target)?;
         self.reseed_metrics();
-        Ok(format!("sesión: {label}"))
+        Ok(format!("session: {label}"))
     }
 
     fn rename_session(&mut self, old: &str, new: &str) -> Result<String> {
@@ -1109,12 +1297,12 @@ impl Agent {
             // Active session: rename in place and keep working there.
             let to = named_session_dir(new);
             self.session.relabel(&to, new)?;
-            return Ok(format!("sesión {old} renombrada a {new} (actual)"));
+            return Ok(format!("session {old} renamed to {new} (current)"));
         }
         crate::session::rename_session(&sessions_root(), old, new)?;
         let to = named_session_dir(new);
         crate::session::set_session_title(&to, new)?;
-        Ok(format!("sesión {old} renombrada a {new}"))
+        Ok(format!("session {old} renamed to {new}"))
     }
 
     /// /rename <nuevo> with no old name: rename the active session.
@@ -1138,7 +1326,7 @@ impl Agent {
             let from = self.session.dir.clone();
             self.session.relabel(&to, new)?;
             let _ = from;
-            return Ok(format!("sesión default renombrada a {new} (actual)"));
+            return Ok(format!("default session renamed to {new} (current)"));
         }
         self.rename_session(&label.clone(), new)
     }
@@ -1148,12 +1336,12 @@ impl Agent {
         let target = named_session_dir(name);
         if crate::session::log_len(&target) > 0 {
             return Err(Error::Config(format!(
-                "la sesión {name} ya existe; usa /session {name}"
+                "session {name} already exists; use /session {name}"
             )));
         }
         self.session = Session::open(&target)?;
         self.reseed_metrics();
-        Ok(format!("sesión nueva: {name}"))
+        Ok(format!("new session: {name}"))
     }
 
     fn clear(&mut self) -> Result<String> {
@@ -1193,7 +1381,7 @@ impl Agent {
             .checked_div(total)
             .unwrap_or(0);
         let mut out = format!(
-            "model {} · effort {} · plan {} · perfil {} · {} msgs · {:.1}/{:.1} KiB historia · cache sesión {}/{} ({pct}%) · último turno: prompt {} (cache {}/{})",
+            "model {} · effort {} · plan {} · profile {} · {} msgs · {:.1}/{:.1} KiB history · session cache {}/{} ({pct}%) · last turn: prompt {} (cache {}/{})",
             self.model,
             self.effort.as_str(),
             if self.plan_mode { "on" } else { "off" },
@@ -1225,7 +1413,7 @@ impl Agent {
 
     fn mcp_list(&self) -> String {
         if self.mcp_servers.is_empty() {
-            return "mcp: sin servidores (config global: mcpServers)".into();
+            return "mcp: no servers (global config: mcpServers)".into();
         }
         let mut out = String::new();
         for srv in &self.mcp_servers {
@@ -1271,7 +1459,7 @@ impl Agent {
         self.mcp_servers = servers;
         self.tools_json = tools::tools_json_for(&self.ext).into_boxed_slice();
         Ok(format!(
-            "mcp recargado: {} servidor(es), {n_tools} tools, {skipped} omitidos (la caché del servidor se invalida en el próximo turno)",
+            "mcp reloaded: {} server(s), {n_tools} tools, {skipped} skipped (server cache invalidated on the next turn)",
             self.mcp_servers.len()
         ))
     }
@@ -1654,6 +1842,25 @@ fn retry_or_fatal(e: std::io::Error) -> Result<Sent> {
 }
 
 #[cfg(feature = "tls")]
+fn setup_cmd(args: &[String]) -> Result<()> {
+    let a = parse_flags(args, &["--base-url", "--model", "--profile"])?;
+    if let Some(word) = a.words.first() {
+        return Err(Error::Config(format!("unexpected argument {word}")));
+    }
+    let path = config::global_config_path()
+        .ok_or_else(|| Error::Config("no HOME or XDG_CONFIG_HOME for the global config".into()))?;
+    let profile = a.profile.as_deref().unwrap_or("default");
+    let url = a.base_url.unwrap_or_else(base_url_env);
+    let model = a.model.unwrap_or_else(default_model);
+    println!(
+        "{}",
+        config::init_global(&path, profile, &url, &model, "DEEPSEEK_API_KEY")?
+    );
+    println!("next: export DEEPSEEK_API_KEY=... && clarkode doctor && clarkode tui");
+    Ok(())
+}
+
+#[cfg(feature = "tls")]
 fn doctor_cmd(args: &[String]) -> Result<()> {
     let a = parse_flags(args, &["--base-url", "--model", "--profile"])?;
     if let Some(word) = a.words.first() {
@@ -1688,13 +1895,28 @@ fn doctor_cmd(args: &[String]) -> Result<()> {
         base.port,
         base.path
     );
-    println!("perfil: {profile_name}");
+    println!("profile: {profile_name}");
     println!("session: {}", session_dir(None).display());
     println!("api key: {}", if key { "present" } else { "MISSING" });
     println!(
-        "{}: ok, conectado en {elapsed:?}",
+        "{}: ok, connected in {elapsed:?}",
         if base.tls { "tls" } else { "http" }
     );
+    if !key {
+        return Err(Error::Config(format!(
+            "api key MISSING: export {key_var} for profile {profile_name} (endpoint {url})"
+        )));
+    }
+    let api_key = std::env::var(key_var).unwrap_or_default();
+    match fetch_models(&base, &api_key) {
+        Ok(models) => println!("models: ok ({} en el endpoint)", models.len()),
+        Err(Error::Http { status, .. }) if matches!(status, 401 | 403) => {
+            return Err(Error::Config(format!(
+                "{key_var} is rejected by {url} (HTTP {status}); check the key or the profile"
+            )));
+        }
+        Err(e) => println!("models: aviso: {e}"),
+    }
     Ok(())
 }
 
@@ -1743,6 +1965,13 @@ fn migrate_cmd(args: &[String]) -> Result<()> {
         "events.jsonl kept frozen as legacy; sessions now append to events.wal (dual replay on open)"
     );
     Ok(())
+}
+
+#[cfg(not(feature = "tls"))]
+fn setup_cmd(_args: &[String]) -> Result<()> {
+    Err(Error::Config(
+        "this build is local-only (no tls); edit the config file directly".into(),
+    ))
 }
 
 #[cfg(not(feature = "tls"))]
@@ -1918,7 +2147,7 @@ fn models_cmd(args: &[String]) -> Result<()> {
         println!("{}", m.line(m.id == current));
     }
     eprintln!(
-        "{} modelos en {}://{}:{}{}",
+        "{} models at {}://{}:{}{}",
         models.len(),
         base.scheme(),
         base.host,
@@ -1951,6 +2180,49 @@ fn cli_sink() -> impl FnMut(AgentEvent<'_>) {
         ),
         AgentEvent::TurnDone => println!(),
     }
+}
+
+#[cfg(feature = "tls")]
+fn mcp_cmd(args: &[String]) -> Result<()> {
+    for arg in args {
+        match arg.as_str() {
+            "list" | "reload" => {}
+            other => {
+                return Err(Error::Config(format!(
+                    "unexpected mcp argument {other}; use: clarkode mcp [list|reload]"
+                )));
+            }
+        }
+    }
+    let specs: Vec<mcp::McpSpec> = config::load_global_mcp_servers()?
+        .into_iter()
+        .map(|(name, c)| mcp::McpSpec {
+            name,
+            command: c.command,
+            args: c.args,
+            env: c.env,
+        })
+        .collect();
+    if specs.is_empty() {
+        println!("mcp: no servers (global config: mcpServers)");
+        return Ok(());
+    }
+    let (servers, tools, skipped) = mcp::discover_mcp_servers(&specs, tools::BUILTIN_TOOL_NAMES);
+    for srv in &servers {
+        println!(
+            "{} [{}] {} tools",
+            srv.name(),
+            if srv.dead() { "muerto" } else { "vivo" },
+            srv.tool_count()
+        );
+        for t in tools.iter().filter(|t| t.server == srv.name()) {
+            println!("  {} ({})", t.exposed_name, t.remote_name);
+        }
+    }
+    if skipped > 0 {
+        println!("omitidos: {skipped}");
+    }
+    Ok(())
 }
 
 #[cfg(feature = "tls")]
@@ -2115,7 +2387,7 @@ fn bot_cmd(args: &[String]) -> Result<()> {
                     reply.push_str(&format!("· error: {e}"));
                 }
                 if reply.trim().is_empty() {
-                    reply = "· (sin respuesta)".into();
+                    reply = "· (no response)".into();
                 }
                 if let Err(e) = platform.send(msg.chat, &reply) {
                     eprintln!("clarkode: send error chat {}: {e}", msg.chat);
@@ -2179,6 +2451,13 @@ fn pipe_mode() -> Result<()> {
 }
 
 #[cfg(not(feature = "tls"))]
+fn mcp_cmd(_args: &[String]) -> Result<()> {
+    Err(Error::Config(
+        "this build is local-only (no tls); use: clarkode local".into(),
+    ))
+}
+
+#[cfg(not(feature = "tls"))]
 fn tui_cmd(_args: &[String]) -> Result<()> {
     Err(Error::Config(
         "this build is local-only (no tls); use: clarkode local".into(),
@@ -2219,6 +2498,30 @@ mod tests {
         assert!(validate_session_name("..").is_err());
         assert!(validate_session_name("../fuera").is_err());
         assert!(validate_session_name("a/b").is_err());
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn short_flags_match_long_flags() {
+        let args: Vec<String> = ["-m", "flash", "-e", "max", "-s", "trabajo", "-y"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let a = parse_flags(&args, &["--model", "--effort", "--session", "--yolo"]).unwrap();
+        assert_eq!(a.model.as_deref(), Some(MODEL_FLASH));
+        assert_eq!(a.effort, Some(Effort::Max));
+        assert_eq!(a.session.as_deref(), Some("trabajo"));
+        assert!(a.yolo);
+    }
+
+    #[test]
+    fn yolo_skips_ask_but_not_deny() {
+        use config::Decision::*;
+        assert_eq!(Agent::permission_outcome(Deny, true), Deny);
+        assert_eq!(Agent::permission_outcome(Deny, false), Deny);
+        assert_eq!(Agent::permission_outcome(Ask, true), Allow);
+        assert_eq!(Agent::permission_outcome(Ask, false), Ask);
+        assert_eq!(Agent::permission_outcome(Allow, false), Allow);
     }
 
     #[cfg(feature = "tls")]

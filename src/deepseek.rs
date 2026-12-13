@@ -64,6 +64,16 @@ impl Effort {
             Effort::Max => "max",
         }
     }
+
+    /// Ctrl-T: default -> low -> high -> max -> default.
+    pub fn cycle(self) -> Self {
+        match self {
+            Effort::None => Effort::Low,
+            Effort::Low => Effort::High,
+            Effort::High => Effort::Max,
+            Effort::Max => Effort::None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

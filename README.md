@@ -3,6 +3,17 @@
 Harness de agentes mínimo para DeepSeek V4, escrito en Rust. Un hilo, una forma
 de wire, sin runtime async, sin dependencias fuera de TLS.
 
+## Instalación
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/SrDicov/clarkode/master/install.sh | sh
+```
+
+Instala el binario musl estático en `~/.local/bin` (x86_64 o aarch64).
+Solo Linux: macOS y Windows no están soportados.
+`CLARKODE_INSTALL_DIR` cambia el destino; `./install.sh --binary <ruta>` instala
+un binario local. Sin red, compila desde el código:
+
 ## Build
 
 ```sh
@@ -136,9 +147,11 @@ antes que el hook.
 
 Permisos por tool (`allow`/`ask`/`deny`, globs `tool:sujeto*`): en la TUI,
 `ask` confirma inline `[y/n/a]` (`a` = siempre en esta sesión); en CLI y bots
-`ask` es fail-closed salvo `--yolo`. Sin config, lectura (`read_file`,
-`list_dir`, `grep`) es allow y el resto ask. `/plan` sigue bloqueando duro
-`bash`/`write_file`/`edit_file`/`subagent` aunque haya `--yolo`.
+`ask` es fail-closed salvo `--yolo`. `--yolo` salta `ask`, nunca `deny`: una
+regla `deny` explícita del usuario gana siempre. Sin config, lectura
+(`read_file`, `list_dir`, `grep`) es allow y el resto ask. `/plan` sigue
+bloqueando duro `bash`/`write_file`/`edit_file`/`subagent` aunque haya
+`--yolo`.
 
 El system prompt es el de Clarkode más `AGENTS.md` del directorio actual si
 existe. `--system-file <ruta>` reemplaza esa lectura: nunca se cargan ambos.
@@ -276,6 +289,10 @@ Cada módulo tiene un contrato; se extiende implementándolo, no añadiendo capa
 
 ## Límites conocidos
 
+- Plataforma: solo Linux (musl x86_64/aarch64). macOS y Windows no están
+  soportados: el sandbox usa Landlock/seccomp y el aislamiento de hijos se apoya
+  en `/proc` y `poll(2)` propios de Linux.
+
 - 1 MiB por línea/evento SSE, 4 MiB por buffer de turno, 16 MiB de historia en RAM.
 - Resultados de tool de hasta 16 KiB inline; el resto a `results/<id>.txt` con
   preview cabeza+cola y presupuesto FIFO de 64 MiB.
@@ -302,12 +319,15 @@ Cada módulo tiene un contrato; se extiende implementándolo, no añadiendo capa
 - Uso y coste acumulados se persisten como líneas `usage` en `events.jsonl`,
   así que sobreviven a reinicios y a `/session`.
 
-## Fuera de v1.0.0 (cortes declarados)
+## Cortes declarados (histórico v1.0.0)
+
+La versión actual del producto es la de `Cargo.toml` (2.0.1). Esta tabla viene
+de v1.0.0 y algunas filas ya están cerradas: MCP stdio existe (ver arriba) y
+aarch64 arranca bajo `qemu-aarch64` (no probado en hardware ARM real).
 
 | Corte | Razón | Coste de cerrarlo |
 |---|---|---|
-| aarch64 verificado | El target no está instalado y el gate no permite instalar toolchains. El código no tiene asm propio. | `rustup target add aarch64-unknown-linux-musl` + linker musl. |
-| MCP (Fase 3) | Cliente stdio persistente: `initialize`, `tools/list` paginado y `tools/call` (JSON-RPC 2.0, 1 JSON/línea), `/mcp list|reload`, servidor de eco de test. | Solo stdio; sin HTTP/SSE (puente `mcp-remote` del propio MCP hace de cliente si hace falta). |
+| aarch64 en hardware real | Solo verificado bajo qemu; no hay máquina ARM. | Probar el binario musl en un dispositivo ARM. |
 | Cancelación con fixture determinista | Verificada en pty (turno cancelado, TUI usable, historial válido), no con servidor de fixtures. | Un fixture más con el caso cancelado. |
 | Medición en VPS de 128 MB | Requiere acceso al VPS. | Copiar el binario y `/usr/bin/time -v`. |
 | Smoke live en CI | Requiere `DEEPSEEK_API_KEY`; no se commitea una clave. | Variable de entorno en CI. |
@@ -317,8 +337,10 @@ Cada módulo tiene un contrato; se extiende implementándolo, no añadiendo capa
 
 ## Métricas medidas (x86_64-unknown-linux-musl, release)
 
-- Binario estático stripped: **1,99 MiB** (2.094.000 B Fase 3; objetivo <2,5 MiB de la spec TUI,
-  límite 5 MiB).
-- Cold start `--version`: **1 ms** (10 corridas).
-- VmHWM: **1.292 KiB** en TUI idle (pre-Fase 1); **1.988 KiB** en un turno live con TLS,
-  streaming y tool calling (medido en HEAD con el binario release).
+Cifras vivas: `BENCH.md`, regenerado por `scripts/bench.sh`. Límite de release:
+2 MiB de binario.
+
+- Binario estático stripped: **~1,95 MiB** (2.044.848 B al escribir esto).
+- Cold start `--version`: **1 ms** mediana y P99 (100 corridas).
+- VmHWM: **1.624 KiB** en el bench; **1.988 KiB** en un turno live con TLS,
+  streaming y tool calling.

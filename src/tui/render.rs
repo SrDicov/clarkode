@@ -86,6 +86,26 @@ pub(super) fn fmt_tokens(n: u64) -> String {
     }
 }
 
+/// Header bar: the left text plus a right-aligned PLAN badge.
+fn header_row(header: &str, plan: bool, cols: usize) -> markdown::StyledLine {
+    let text = if plan {
+        let badge = " PLAN ";
+        let width = cols.saturating_sub(badge.chars().count());
+        let left = truncate(header, width);
+        let pad = width.saturating_sub(left.chars().count());
+        format!("{left}{}{badge}", " ".repeat(pad))
+    } else {
+        truncate(header, cols)
+    };
+    markdown::StyledLine {
+        spans: vec![markdown::Span {
+            link: None,
+            style: Style::Plain,
+            text: truncate(&text, cols),
+        }],
+    }
+}
+
 impl Tui {
     /// Logical composer lines: the input split at real newlines.
     pub(super) fn input_lines(&self) -> Vec<String> {
@@ -115,8 +135,9 @@ impl Tui {
             .count()
     }
 
-    /// Rendered composer rows, one per logical line of the window.
-    pub(super) fn composer_rows(&self, cols: usize) -> Vec<String> {
+    /// Rendered composer rows, one per logical line of the window. Spans are
+    /// built directly so the text is moved, never cloned.
+    pub(super) fn composer_rows(&self, cols: usize) -> Vec<markdown::StyledLine> {
         let lines = self.input_lines();
         let (start, n) = self.composer_window();
         let avail = cols.saturating_sub(2).max(1);
@@ -141,9 +162,27 @@ impl Tui {
                 let shown = if display_cols(&l) > avail {
                     l.chars().skip(display_cols(&l) - avail).collect()
                 } else {
-                    l.clone()
+                    l
                 };
-                truncate(&format!("{mark}{shown}"), cols)
+                let shown: String = if shown.chars().count() > avail {
+                    shown.chars().take(avail).collect()
+                } else {
+                    shown
+                };
+                let mut spans = Vec::with_capacity(2);
+                spans.push(markdown::Span {
+                    link: None,
+                    style: if i == 0 { Style::Accent } else { Style::Plain },
+                    text: mark.to_string(),
+                });
+                if !shown.is_empty() {
+                    spans.push(markdown::Span {
+                        link: None,
+                        style: Style::Plain,
+                        text: shown,
+                    });
+                }
+                markdown::StyledLine { spans }
             })
             .collect()
     }
@@ -212,7 +251,7 @@ impl Tui {
     pub(super) fn on_mouse(&mut self, m: Mouse, rows: usize, cols: usize) {
         let rows = rows.max(3);
         let (_, n) = self.composer_window();
-        let popup_rows = self.popup_items().len().min(MAX_POPUP_ROWS);
+        let popup_rows = self.popup().len().min(MAX_POPUP_ROWS);
         let height = rows.saturating_sub(2 + n + popup_rows);
         match m.button {
             MouseButton::WheelUp => self.scroll = self.scroll.saturating_add(3),
@@ -232,14 +271,14 @@ impl Tui {
                     }
                     if let Some(text) = block.copy.clone() {
                         copy_osc52(&text);
-                        self.status = "copiado (OSC 52); si no, Shift+arrastrar".into();
+                        self.status = "copied (OSC 52); otherwise Shift+drag".into();
                     }
                     let _ = li;
                 } else if (2 + height..2 + height + popup_rows).contains(&m.y) {
                     let row = m.y - 2 - height;
-                    if let Some((name, _)) = self.popup_items().get(row) {
-                        self.input = format!("/{name} ").chars().collect();
-                        self.cursor = self.input.len();
+                    if self.popup().get(row).is_some() {
+                        self.popup_sel = row;
+                        self.complete_popup();
                     }
                 } else if (2 + height + popup_rows..2 + height + popup_rows + n).contains(&m.y) {
                     // Composer click: move the cursor to that cell.
@@ -295,33 +334,36 @@ impl Tui {
     pub(super) fn frame_styled(&self, rows: usize, cols: usize) -> Vec<markdown::StyledLine> {
         let rows = rows.max(3);
         let mut out = Vec::with_capacity(rows);
-        let plain = |s: String| markdown::StyledLine {
-            spans: vec![markdown::Span {
-                link: None,
-                style: Style::Plain,
-                text: s,
-            }],
-        };
-        out.push(plain(truncate(&self.header, cols)));
+        out.push(header_row(&self.header, self.plan, cols));
         let (_, n) = self.composer_window();
-        let popup = self.popup_items();
+        let popup = self.popup();
         let popup_rows = popup.len().min(MAX_POPUP_ROWS);
         let height = rows - 2 - n - popup_rows;
         out.extend(self.window(height, cols).into_iter().map(|w| w.line));
-        for (i, (name, desc)) in popup.iter().take(MAX_POPUP_ROWS).enumerate() {
+        for i in 0..popup_rows {
+            let Some((name, desc)) = popup.get(i) else {
+                break;
+            };
             let sel = i == self.popup_sel.min(popup_rows.saturating_sub(1));
             out.push(markdown::StyledLine {
                 spans: vec![markdown::Span {
-                    style: if sel { Style::User } else { Style::Dim },
+                    style: if sel { Style::Accent } else { Style::Dim },
+                    // Argument suggestions carry a short description too.
                     text: truncate(&format!(" /{name}  {desc}"), cols),
                     link: None,
                 }],
             });
         }
         for row in self.composer_rows(cols) {
-            out.push(plain(row));
+            out.push(row);
         }
-        out.push(plain(truncate(&self.footer(cols), cols)));
+        out.push(markdown::StyledLine {
+            spans: vec![markdown::Span {
+                style: Style::Dim,
+                text: truncate(&self.footer(cols), cols),
+                link: None,
+            }],
+        });
         out
     }
 

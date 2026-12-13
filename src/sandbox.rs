@@ -70,6 +70,38 @@ const RO_PATHS: &[&[u8]] = &[
 ];
 const RW_PATHS: &[&[u8]] = &[b"/dev/null\0", b"/dev/tty\0", b"/dev/pts\0"];
 
+/// Per-user caches a coding agent must write (cargo, pip, npm) or builds die
+/// with EACCES. Never $HOME itself and never ~/.config: a child able to
+/// rewrite the user's clarkode config could register hooks and run code.
+const HOME_RW_DIRS: &[&str] = &[".cargo", ".cache", ".npm"];
+/// Toolchains are read+execute; installing one is the user's job, not a tool's.
+const HOME_RO_DIRS: &[&str] = &[".rustup"];
+/// Cache dirs need to create, rename and delete entries inside them, not just
+/// write an existing file: a package manager's tempfile+rename fails otherwise.
+const RW_DIR: u64 = RW
+    | LL_READ_DIR
+    | LL_MAKE_REG
+    | LL_MAKE_DIR
+    | LL_REMOVE_FILE
+    | LL_REMOVE_DIR
+    | LL_MAKE_SYM
+    | LL_TRUNCATE
+    | LL_REFER;
+
+fn add_home(
+    ruleset: i32,
+    home: &std::ffi::OsStr,
+    dir: &str,
+    access: u64,
+    handled: u64,
+) -> std::io::Result<()> {
+    let p = std::path::Path::new(home).join(dir);
+    match std::ffi::CString::new(p.as_os_str().as_encoded_bytes()) {
+        Ok(c) => add_path(ruleset, c.as_bytes_with_nul(), access, handled),
+        Err(_) => Ok(()),
+    }
+}
+
 #[repr(C)]
 struct RulesetAttr {
     handled_access_fs: u64,
@@ -192,6 +224,14 @@ fn landlock() -> std::io::Result<()> {
         for p in RW_PATHS {
             add_path(ruleset, p, RW, handled)?;
         }
+        if let Some(home) = std::env::var_os("HOME") {
+            for dir in HOME_RW_DIRS {
+                add_home(ruleset, &home, dir, RW_DIR, handled)?;
+            }
+            for dir in HOME_RO_DIRS {
+                add_home(ruleset, &home, dir, RO, handled)?;
+            }
+        }
         // /proc/self only: the child reads its own scrubbed environ, never
         // the parent's. The pid dir exists now; the magic link resolves to it.
         let mut own = [0u8; 64];
@@ -223,6 +263,7 @@ const DENIED: &[libc::c_long] = &[
     libc::SYS_process_vm_readv,
     libc::SYS_process_vm_writev,
     libc::SYS_kexec_load,
+    #[cfg(target_arch = "x86_64")]
     libc::SYS_kexec_file_load,
     libc::SYS_reboot,
     libc::SYS_swapon,
@@ -254,8 +295,8 @@ fn seccomp() -> std::io::Result<()> {
         jf: 0,
         k,
     };
-    // 4 prologue + 2 per denied syscall + 1 allow; DENIED len is fixed.
-    let mut filters = [stmt(0, 0); 5 + 2 * 25];
+    // 4 prologue + 2 per denied syscall + 1 allow.
+    let mut filters = [stmt(0, 0); 5 + 2 * DENIED.len()];
     let mut i = 0;
     filters[i] = stmt(LD_W_ABS, 4); // arch
     i += 1;
@@ -457,6 +498,28 @@ mod tests {
             !std::path::Path::new(&probe).exists(),
             "probe must not exist"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn home_caches_are_writable_but_config_is_not() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut s, dir) = session();
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
+        let tag = std::process::id();
+        let probe = format!("{home}/.cache/clarkode-probe-{tag}");
+        let run = bash(
+            &mut s,
+            &format!(
+                "mkdir -p {home}/.cache; echo ok > {probe} && echo CACHE_WRITE_OK; \
+                 mkdir -p {home}/.config 2>/dev/null; echo x > {home}/.config/clarkode-probe-{tag} \
+                 2>/dev/null && echo CONFIG_WRITE_OK || echo CONFIG_DENIED"
+            ),
+        );
+        let _ = std::fs::remove_file(&probe);
+        let _ = std::fs::remove_file(format!("{home}/.config/clarkode-probe-{tag}"));
+        assert!(run.text.contains("CACHE_WRITE_OK"), "{}", run.text);
+        assert!(run.text.contains("CONFIG_DENIED"), "{}", run.text);
         std::fs::remove_dir_all(&dir).ok();
     }
 

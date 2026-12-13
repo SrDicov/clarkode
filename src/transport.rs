@@ -289,6 +289,15 @@ pub fn write_head<W: Write>(
     write!(w, "Connection: keep-alive\r\n\r\n")
 }
 
+/// Tests never talk to the real network: loopback fixtures only.
+#[cfg(all(test, feature = "tls"))]
+fn assert_loopback(addr: &std::net::SocketAddr) {
+    assert!(
+        addr.ip().is_loopback(),
+        "tests must only connect to loopback, got {addr}"
+    );
+}
+
 /// Plain-TCP connection with the same timeout policy as the TLS one.
 #[cfg(feature = "tls")]
 pub fn connect_plain(
@@ -302,6 +311,8 @@ pub fn connect_plain(
         .to_socket_addrs()?
         .next()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address for host"))?;
+    #[cfg(test)]
+    assert_loopback(&addr);
     let sock = std::net::TcpStream::connect_timeout(&addr, connect_timeout)?;
     sock.set_read_timeout(Some(idle_timeout))?;
     sock.set_write_timeout(Some(idle_timeout))?;
@@ -558,6 +569,8 @@ mod tls {
                 .to_socket_addrs()?
                 .next()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address"))?;
+            #[cfg(test)]
+            assert_loopback(&addr);
             let sock = TcpStream::connect_timeout(&addr, connect_timeout)?;
             sock.set_nonblocking(true)?;
             sock.set_nodelay(true)?;

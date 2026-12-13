@@ -17,14 +17,35 @@ pub enum Key {
     PgUp,
     PgDn,
     Tab,
+    BackTab,
     Esc,
+    CtrlA,
+    CtrlB,
     CtrlC,
     CtrlD,
+    CtrlE,
+    CtrlF,
+    CtrlK,
     CtrlL,
+    CtrlN,
+    CtrlO,
+    CtrlP,
+    CtrlT,
     CtrlU,
     CtrlW,
+    CtrlY,
     CtrlZ,
-    CtrlO,
+    CtrlHome,
+    CtrlEnd,
+    CtrlLeft,
+    CtrlRight,
+    AltB,
+    AltD,
+    AltF,
+    AltBackspace,
+    AltLeft,
+    AltRight,
+    AltDelete,
     Mouse(Mouse),
     Resize,
 }
@@ -106,15 +127,59 @@ pub fn could_extend(buf: &[u8]) -> bool {
     body.iter().all(|b| b.is_ascii_digit() || *b == b';') && body.len() < 8
 }
 
+/// Ctrl+letter reported by the Kitty protocol (CSI u).
+fn ctrl_key(code: u32) -> Option<Key> {
+    Some(match code {
+        97 => Key::CtrlA,
+        98 => Key::CtrlB,
+        99 => Key::CtrlC,
+        100 => Key::CtrlD,
+        101 => Key::CtrlE,
+        102 => Key::CtrlF,
+        104 => Key::Backspace,
+        107 => Key::CtrlK,
+        108 => Key::CtrlL,
+        110 => Key::CtrlN,
+        111 => Key::CtrlO,
+        112 => Key::CtrlP,
+        116 => Key::CtrlT,
+        117 => Key::CtrlU,
+        119 => Key::CtrlW,
+        121 => Key::CtrlY,
+        122 => Key::CtrlZ,
+        _ => return None,
+    })
+}
+
+/// Alt+letter reported by the Kitty protocol (CSI u).
+fn alt_key(code: u32) -> Option<Key> {
+    Some(match code {
+        98 => Key::AltB,
+        100 => Key::AltD,
+        102 => Key::AltF,
+        127 => Key::AltBackspace,
+        _ => return None,
+    })
+}
+
 /// Parse one key from `input`. `None` means the sequence is incomplete.
 pub fn parse_key(input: &[u8]) -> Option<(Key, usize)> {
     let b = *input.first()?;
     let key = match b {
+        0x01 => (Key::CtrlA, 1),
+        0x02 => (Key::CtrlB, 1),
         0x03 => (Key::CtrlC, 1),
         0x04 => (Key::CtrlD, 1),
+        0x05 => (Key::CtrlE, 1),
+        0x06 => (Key::CtrlF, 1),
+        0x0b => (Key::CtrlK, 1),
         0x0c => (Key::CtrlL, 1),
+        0x0e => (Key::CtrlN, 1),
+        0x10 => (Key::CtrlP, 1),
+        0x14 => (Key::CtrlT, 1),
         0x15 => (Key::CtrlU, 1),
         0x17 => (Key::CtrlW, 1),
+        0x19 => (Key::CtrlY, 1),
         0x1a => (Key::CtrlZ, 1),
         0x0f => (Key::CtrlO, 1),
         b'\r' => (Key::Enter, 1),
@@ -159,15 +224,34 @@ pub fn parse_key(input: &[u8]) -> Option<(Key, usize)> {
                 let body = std::str::from_utf8(&input[2..end]).unwrap_or("");
                 let mut it = body.split(';');
                 let code: u32 = it.next().and_then(|c| c.parse().ok()).unwrap_or(27);
-                let key = match code {
-                    13 => Key::Newline,
-                    27 => Key::Esc,
-                    c => char::from_u32(c).map(Key::Char).unwrap_or(Key::Esc),
+                // 1-based modifier set: shift=1, alt=2, ctrl=4, super=8.
+                let mods = it
+                    .next()
+                    .and_then(|c| c.split(':').next())
+                    .and_then(|c| c.parse::<u32>().ok())
+                    .unwrap_or(1)
+                    .saturating_sub(1);
+                let (shift, alt, ctrl) = (mods & 1 != 0, mods & 2 != 0, mods & 4 != 0);
+                let key = if code == 9 && shift {
+                    Key::BackTab
+                } else if code == 13 || code == 10 {
+                    Key::Newline
+                } else if code == 27 {
+                    Key::Esc
+                } else if code == 127 {
+                    Key::Backspace
+                } else if ctrl {
+                    ctrl_key(code).unwrap_or(Key::Esc)
+                } else if alt {
+                    alt_key(code).unwrap_or(Key::Esc)
+                } else {
+                    char::from_u32(code).map(Key::Char).unwrap_or(Key::Esc)
                 };
                 return Some((key, end + 1));
             }
             let seq: &[(&[u8], Key)] = &[
                 (b"\x1b\r", Key::Newline),
+                (b"\x1bZ", Key::BackTab),
                 (b"\x1b[A", Key::Up),
                 (b"\x1b[B", Key::Down),
                 (b"\x1b[C", Key::Right),
@@ -183,6 +267,21 @@ pub fn parse_key(input: &[u8]) -> Option<(Key, usize)> {
                 (b"\x1bOB", Key::Down),
                 (b"\x1bOC", Key::Right),
                 (b"\x1bOD", Key::Left),
+                // Modifier arrows and home/end (xterm CSI 1;N X).
+                (b"\x1b[1;3D", Key::AltLeft),
+                (b"\x1b[1;5D", Key::CtrlLeft),
+                (b"\x1b[1;3C", Key::AltRight),
+                (b"\x1b[1;5C", Key::CtrlRight),
+                (b"\x1b[1;5H", Key::CtrlHome),
+                (b"\x1b[1;5F", Key::CtrlEnd),
+                (b"\x1b[3;3~", Key::AltDelete),
+                (b"\x1b[3;5~", Key::AltDelete),
+                (b"\x1b[Z", Key::BackTab),
+                // Alt+letter (ESC prefix), and Alt+Backspace.
+                (b"\x1bb", Key::AltB),
+                (b"\x1bf", Key::AltF),
+                (b"\x1bd", Key::AltD),
+                (b"\x1b\x7f", Key::AltBackspace),
             ];
             if let Some((full, key)) = seq.iter().find(|(full, _)| input.starts_with(full)) {
                 (*key, full.len())
@@ -291,6 +390,29 @@ mod tests {
         assert_eq!(paste_state(b"\x1b[200~"), PasteState::Start);
         assert_eq!(paste_state(b"\x1b[200~hola"), PasteState::Start);
         assert_eq!(paste_state(b"\x1b[A"), PasteState::No);
+    }
+
+    #[test]
+    fn modified_keys_and_ctrl_letters() {
+        assert_eq!(parse_key(b"\x01").unwrap().0, Key::CtrlA);
+        assert_eq!(parse_key(b"\x0b").unwrap().0, Key::CtrlK);
+        assert_eq!(parse_key(b"\x14").unwrap().0, Key::CtrlT);
+        assert_eq!(parse_key(b"\x19").unwrap().0, Key::CtrlY);
+        assert_eq!(parse_key(b"\x08").unwrap().0, Key::Backspace, "Ctrl-H");
+        assert_eq!(parse_key(b"\x1b[Z").unwrap().0, Key::BackTab);
+        assert_eq!(parse_key(b"\x1b[1;5D").unwrap().0, Key::CtrlLeft);
+        assert_eq!(parse_key(b"\x1b[1;3C").unwrap().0, Key::AltRight);
+        assert_eq!(parse_key(b"\x1b[3;5~").unwrap().0, Key::AltDelete);
+        assert_eq!(parse_key(b"\x1bb").unwrap().0, Key::AltB);
+        assert_eq!(parse_key(b"\x1b\x7f").unwrap().0, Key::AltBackspace);
+        // Kitty: shift+tab, ctrl+letter and alt+letter.
+        assert_eq!(parse_key(b"\x1b[9;2u").unwrap().0, Key::BackTab);
+        assert_eq!(parse_key(b"\x1b[97;5u").unwrap().0, Key::CtrlA);
+        assert_eq!(parse_key(b"\x1b[98;3u").unwrap().0, Key::AltB);
+        assert_eq!(parse_key(b"\x1b[107;5u").unwrap().0, Key::CtrlK);
+        assert_eq!(parse_key(b"\x1b[116;5u").unwrap().0, Key::CtrlT);
+        // A plain letter keeps its character.
+        assert_eq!(parse_key(b"\x1b[98u").unwrap().0, Key::Char('b'));
     }
 
     #[test]

@@ -72,9 +72,9 @@ impl Permissions {
     }
 
     pub fn report(&self) -> String {
-        let mut out = String::from("permisos:");
+        let mut out = String::from("permissions:");
         if !self.is_configured() {
-            out.push_str("\n  (sin config: lectura allow, mutación ask; --yolo lo salta)");
+            out.push_str("\n  (no config: reads allow, mutations ask; --yolo skips ask, not deny)");
             return out;
         }
         for (label, rules) in [
@@ -248,6 +248,47 @@ fn global_path() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".config/clarkode/config.json"))
 }
 
+/// Where `setup` writes: `CLARKODE_CONFIG` wins (it is the user's own file
+/// when set), then the XDG/HOME global path.
+pub fn global_config_path() -> Option<PathBuf> {
+    match std::env::var_os("CLARKODE_CONFIG") {
+        Some(p) if !p.is_empty() => Some(PathBuf::from(p)),
+        _ => global_path(),
+    }
+}
+
+/// First-run setup: write the global config with one provider profile.
+/// Never overwrites an existing file and never stores a key, only the name
+/// of the env var that holds it.
+pub fn init_global(
+    path: &std::path::Path,
+    profile: &str,
+    base_url: &str,
+    model: &str,
+    key_env: &str,
+) -> Result<String> {
+    if path.exists() {
+        return Ok(format!("{} already exists (unchanged)", path.display()));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut profiles = serde_json::Map::new();
+    profiles.insert(
+        profile.to_string(),
+        serde_json::json!({
+            "base_url": base_url,
+            "api_key_env": key_env,
+            "default_model": model,
+        }),
+    );
+    let value = serde_json::json!({ "profile": profile, "profiles": profiles });
+    std::fs::write(path, format!("{}\n", serde_json::to_string_pretty(&value)?))?;
+    Ok(format!("created {}", path.display()))
+}
+
 fn read_config(path: &std::path::Path) -> Result<Option<Config>> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).map_err(|e| {
@@ -391,7 +432,7 @@ pub fn init_project() -> Result<String> {
     let mut notes = Vec::new();
     let cfg_path = project_config_path();
     if cfg_path.exists() {
-        notes.push(format!("{} ya existe (sin cambios)", cfg_path.display()));
+        notes.push(format!("{} already exists (unchanged)", cfg_path.display()));
     } else {
         if let Some(parent) = cfg_path.parent()
             && !parent.as_os_str().is_empty()
@@ -400,14 +441,14 @@ pub fn init_project() -> Result<String> {
         }
         let template = "{\n  \"profile\": \"default\",\n  \"profiles\": { \"default\": {} },\n  \"permissions\": {\n    \"allow\": [\"read_file\", \"list_dir\", \"grep\"],\n    \"ask\": [\"bash\", \"write_file\", \"edit_file\", \"subagent\"]\n  }\n}\n";
         std::fs::write(&cfg_path, template)?;
-        notes.push(format!("creado {}", cfg_path.display()));
+        notes.push(format!("created {}", cfg_path.display()));
     }
     let agents = std::path::Path::new("AGENTS.md");
     if agents.exists() {
-        notes.push("AGENTS.md ya existe (sin cambios)".into());
+        notes.push("AGENTS.md already exists (unchanged)".into());
     } else {
         std::fs::write(agents, "# Clarkode\n\n## Learned\n")?;
-        notes.push("creado AGENTS.md".into());
+        notes.push("created AGENTS.md".into());
     }
     Ok(format!("init: {}", notes.join(" · ")))
 }
@@ -443,6 +484,29 @@ pub fn learn(fact: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn init_global_writes_profile_once_and_never_a_key() {
+        let dir = std::env::temp_dir().join(format!("clarkode-setup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.json");
+        let msg = init_global(
+            &path,
+            "subq",
+            "http://127.0.0.1:8090/v1",
+            "mi-modelo",
+            "MY_KEY",
+        )
+        .unwrap();
+        assert!(msg.contains("created"), "{msg}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"api_key_env\": \"MY_KEY\""), "{text}");
+        assert!(!text.contains("sk-"), "no key material: {text}");
+        let again = init_global(&path, "x", "y", "z", "K").unwrap();
+        assert!(again.contains("already exists"), "{again}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn mcp_servers_parse_from_global_shape() {

@@ -1,4 +1,10 @@
-# Clarkode v0.4.1
+# Release notes
+
+Versión actual del producto: **v2.0.1** (`Cargo.toml`). El bloque `v0.4.x`
+de abajo es la migración histórica ironfd (slab/WAL/reactor) y no es el
+release del producto; v0.4.0 es un tag intermedio.
+
+# Histórico: migración ironfd (v0.4.1)
 
 Notas ampliadas con el comando exacto por gate. v0.4.0 queda fijado en
 932704e (no se mueve); v0.4.1 documenta la evidencia completa sobre a1d49c3.
@@ -21,7 +27,7 @@ Notas ampliadas con el comando exacto por gate. v0.4.0 queda fijado en
 - cgroup.kill: find /sys/fs/cgroup -maxdepth 4 -name cgroup.kill -writable -> 0 rutas, exit 0 (uid 1000 sin delegacion); el test (c) se cubre con killpg(SIGTERM) -> 200 ms -> SIGKILL.
 - TLS real contra DeepSeek: no medido; el proxy SubQ es HTTP plano (hallazgo, no fallo). Metodo: SSE x100 con --base-url HTTPS real y rustls activo.
 - v0.4.0 (932704e) es un tag intermedio sin las notas completas; el release es v0.4.1 (a38d55b). No usar v0.4.0 como release.
-- Sandbox (Fase D): deniega escrituras fuera del workdir. Tools que escriban en $HOME (caches de cargo, pip, npm) fallan con EACCES. No existe --allow-home; workaround: ejecutar con HOME dentro del workdir o ampliar la allow-list de src/sandbox.rs. Documentado, no resuelto.
+- Sandbox (Fase D): deniega escrituras fuera del workdir salvo caches estándar ($HOME/.cargo, $HOME/.cache, $HOME/.npm escribibles; $HOME/.rustup solo lectura). Otras rutas de $HOME fallan con EACCES. No existe --allow-home; workaround: ejecutar con HOME dentro del workdir.
 
 ---
 
