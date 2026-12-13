@@ -841,7 +841,7 @@ mod tests {
 
     /// Reopen a dir just released by another Session: under parallel tests the
     /// flock can linger a few ms, so retry before failing.
-    fn reopen(dir: &std::path::Path) -> Session {
+    fn open_session(dir: &std::path::Path) -> Session {
         for _ in 0..200 {
             match Session::open(dir) {
                 Ok(s) => return s,
@@ -862,7 +862,7 @@ mod tests {
     fn append_and_replay_roundtrip() {
         let dir = tmpdir("roundtrip");
         {
-            let mut s = Session::open(&dir).unwrap();
+            let mut s = open_session(&dir);
             s.append(msg(Role::User, br#""content":"hola""#)).unwrap();
             s.append(StoredMessage {
                 seq: 0,
@@ -886,7 +886,7 @@ mod tests {
             .unwrap();
             s.sync().unwrap();
         }
-        let s = reopen(&dir);
+        let s = open_session(&dir);
         assert_eq!(s.messages.len(), 3);
         assert_eq!(
             s.messages[1].reasoning.as_deref(),
@@ -903,7 +903,7 @@ mod tests {
     #[test]
     fn torn_wal_tail_is_discarded() {
         let dir = tmpdir("torn");
-        let mut s = Session::open(&dir).unwrap();
+        let mut s = open_session(&dir);
         s.append(msg(Role::User, br#""content":"uno""#)).unwrap();
         s.sync().unwrap();
         drop(s);
@@ -913,7 +913,7 @@ mod tests {
             .unwrap();
         f.write_all(b"IFDW\x01\x01\x00").unwrap();
         drop(f);
-        let s = Session::open(&dir).unwrap();
+        let s = open_session(&dir);
         assert_eq!(s.messages.len(), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -944,12 +944,12 @@ mod tests {
             b"{\"seq\":1,\"kind\":\"msg\",\"role\":\"user\",\"wire\":\"\\\"content\\\":\\\"viejo\\\"\"}\n{\"seq\":2,\"kind\":\"msg\",\"role\":\"assistant\",\"wire\":\"\\\"content\\\":\\\"ok\\\"\"}\n",
         )
         .unwrap();
-        let mut s = Session::open(&dir).unwrap();
+        let mut s = open_session(&dir);
         assert_eq!(s.messages.len(), 2);
         assert!(dir.join(crate::wal::WAL_FILE).exists(), "wal created");
         s.append(msg(Role::User, b"nuevo")).unwrap();
         drop(s);
-        let s = Session::open(&dir).unwrap();
+        let s = open_session(&dir);
         assert_eq!(s.messages.len(), 3);
         assert_eq!(&*s.messages[2].wire, b"nuevo");
         std::fs::remove_dir_all(&dir).ok();
@@ -958,7 +958,7 @@ mod tests {
     #[test]
     fn only_one_writer_per_session() {
         let dir = tmpdir("lock");
-        let first = Session::open(&dir).unwrap();
+        let first = open_session(&dir);
         match Session::open(&dir) {
             Err(Error::Session(m)) => assert!(m.contains("locked"), "{m}"),
             Ok(_) => panic!("second writer must be rejected"),
@@ -1011,7 +1011,7 @@ mod tests {
             cache_miss: 50,
         };
         {
-            let mut s = Session::open(&dir).unwrap();
+            let mut s = open_session(&dir);
             s.record_usage(&u, 0.000_25).unwrap();
             s.record_usage(&u, 0.000_25).unwrap();
             s.append(msg(Role::User, b"uno")).unwrap();
@@ -1045,7 +1045,7 @@ mod tests {
     #[test]
     fn lock_is_held_reflects_the_writer() {
         let dir = tmpdir("lockheld");
-        let s = Session::open(&dir).unwrap();
+        let s = open_session(&dir);
         assert!(lock_is_held(&dir), "our own writer holds the lock");
         drop(s);
         assert!(!lock_is_held(&dir), "released after drop");
@@ -1056,7 +1056,7 @@ mod tests {
     #[test]
     fn undo_until_empty() {
         let dir = tmpdir("undoall");
-        let mut s = Session::open(&dir).unwrap();
+        let mut s = open_session(&dir);
         s.append(msg(Role::User, b"a")).unwrap();
         s.append(msg(Role::Assistant, b"b")).unwrap();
         s.append(msg(Role::User, b"c")).unwrap();
@@ -1070,7 +1070,7 @@ mod tests {
     #[test]
     fn history_recovers_after_compact() {
         let dir = tmpdir("recover");
-        let mut s = Session::open(&dir).unwrap();
+        let mut s = open_session(&dir);
         s.set_history_limit(10);
         s.append(msg(Role::User, b"12345")).unwrap();
         s.append(msg(Role::User, b"67890")).unwrap();
@@ -1085,7 +1085,7 @@ mod tests {
     #[test]
     fn history_cap_rejects_growth() {
         let dir = tmpdir("histcap");
-        let mut s = Session::open(&dir).unwrap();
+        let mut s = open_session(&dir);
         s.set_history_limit(12);
         s.append(msg(Role::User, b"12345")).unwrap();
         s.append(StoredMessage {
@@ -1111,7 +1111,7 @@ mod tests {
     #[test]
     fn clear_archives_and_resets() {
         let dir = tmpdir("clear");
-        let mut s = Session::open(&dir).unwrap();
+        let mut s = open_session(&dir);
         s.append(msg(Role::User, b"uno")).unwrap();
         let archived = s.clear().unwrap();
         assert!(archived.exists());
@@ -1119,7 +1119,7 @@ mod tests {
         assert_eq!(s.seq, 1);
         s.append(msg(Role::User, b"dos")).unwrap();
         drop(s);
-        let s = reopen(&dir);
+        let s = open_session(&dir);
         assert_eq!(s.messages.len(), 1, "only the post-clear session replays");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1127,7 +1127,7 @@ mod tests {
     #[test]
     fn compact_persists_across_replay() {
         let dir = tmpdir("compact");
-        let mut s = Session::open(&dir).unwrap();
+        let mut s = open_session(&dir);
         s.append(msg(Role::User, b"11111")).unwrap();
         s.append(msg(Role::Assistant, b"22222")).unwrap();
         s.append(msg(Role::User, b"33333")).unwrap();
@@ -1136,7 +1136,7 @@ mod tests {
         assert_eq!(s.messages.len(), 1);
         assert_eq!(s.history_bytes(), 5);
         drop(s);
-        let s = Session::open(&dir).unwrap();
+        let s = open_session(&dir);
         assert_eq!(s.messages.len(), 1, "compaction survives replay");
         assert_eq!(&*s.messages[0].wire, b"33333");
         std::fs::remove_dir_all(&dir).ok();
@@ -1145,7 +1145,7 @@ mod tests {
     #[test]
     fn undo_drops_last_turn_and_survives_replay() {
         let dir = tmpdir("undo");
-        let mut s = Session::open(&dir).unwrap();
+        let mut s = open_session(&dir);
         s.append(msg(Role::User, b"turno1")).unwrap();
         s.append(msg(Role::Assistant, b"resp1")).unwrap();
         s.append(msg(Role::User, b"turno2")).unwrap();
@@ -1153,7 +1153,7 @@ mod tests {
         assert_eq!(s.undo_last_turn().unwrap(), 2);
         assert_eq!(s.messages.len(), 2);
         drop(s);
-        let s = Session::open(&dir).unwrap();
+        let s = open_session(&dir);
         assert_eq!(s.messages.len(), 2);
         assert_eq!(&*s.messages[0].wire, b"turno1");
         std::fs::remove_dir_all(&dir).ok();
@@ -1162,7 +1162,7 @@ mod tests {
     #[test]
     fn clear_keeps_a_bounded_number_of_archives() {
         let dir = tmpdir("prune");
-        let mut s = Session::open(&dir).unwrap();
+        let mut s = open_session(&dir);
         for i in 0..(KEEP_ARCHIVES + 3) {
             s.append(msg(Role::User, format!("m{i}").as_bytes()))
                 .unwrap();
@@ -1193,12 +1193,12 @@ mod tests {
     #[test]
     fn audit_partial_is_inert_on_replay() {
         let dir = tmpdir("audit");
-        let mut s = Session::open(&dir).unwrap();
+        let mut s = open_session(&dir);
         s.append(msg(Role::User, b"pregunta")).unwrap();
         s.audit_partial(b"respuesta a medias").unwrap();
         s.audit_partial(b"").unwrap();
         drop(s);
-        let s = Session::open(&dir).unwrap();
+        let s = open_session(&dir);
         assert_eq!(s.messages.len(), 1, "audit is not a message");
         assert_eq!(s.usage.in_tokens, 0, "audit is not usage");
         std::fs::remove_dir_all(&dir).ok();
@@ -1207,7 +1207,7 @@ mod tests {
     #[test]
     fn mixed_compact_and_undo_replay() {
         let dir = tmpdir("mixed");
-        let mut s = Session::open(&dir).unwrap();
+        let mut s = open_session(&dir);
         s.append(msg(Role::User, b"t1")).unwrap();
         s.append(msg(Role::Assistant, b"a1")).unwrap();
         s.append(msg(Role::User, b"t2")).unwrap();
@@ -1221,7 +1221,7 @@ mod tests {
         s.undo_last_turn().unwrap();
         s.append(msg(Role::User, b"t5")).unwrap();
         drop(s);
-        let s = Session::open(&dir).unwrap();
+        let s = open_session(&dir);
         let wires: Vec<&str> = s
             .messages
             .iter()
@@ -1234,7 +1234,7 @@ mod tests {
     #[test]
     fn compact_rewrites_the_log_atomically() {
         let dir = tmpdir("compactdisk");
-        let mut s = Session::open(&dir).unwrap();
+        let mut s = open_session(&dir);
         for i in 0..20 {
             s.append(msg(
                 Role::User,
@@ -1254,7 +1254,7 @@ mod tests {
         assert!(!dir.join("events.wal.tmp").exists());
         assert!(Session::open(&dir).is_err(), "lock survives the rewrite");
         drop(s);
-        let s = Session::open(&dir).unwrap();
+        let s = open_session(&dir);
         assert_eq!(s.messages.len(), 5, "replay after compaction");
         let wires: Vec<String> = s
             .messages
@@ -1276,7 +1276,7 @@ mod tests {
                 .count()
         }
         let dir = tmpdir("fds");
-        let mut s = Session::open(&dir).unwrap();
+        let mut s = open_session(&dir);
         for i in 0..50u32 {
             s.append(msg(Role::User, format!("m{i}").as_bytes()))
                 .unwrap();
@@ -1320,7 +1320,7 @@ mod tests {
     #[test]
     fn preview_handles_multibyte_at_cut_boundaries() {
         let dir = tmpdir("utf8preview");
-        let mut s = Session::open(&dir).unwrap();
+        let mut s = open_session(&dir);
         let data: Vec<u8> = "ñ".repeat(10_000).into_bytes(); // 20 000 bytes
         let id = s.store_bytes(&data).unwrap();
         let p = s.preview(id, 1001, 1001).unwrap();
@@ -1332,7 +1332,7 @@ mod tests {
     #[test]
     fn preview_reads_head_and_tail() {
         let dir = tmpdir("preview");
-        let mut s = Session::open(&dir).unwrap();
+        let mut s = open_session(&dir);
         let data: Vec<u8> = (0..10_000).map(|i| b'a' + (i % 26) as u8).collect();
         let id = s.store_bytes(&data).unwrap();
         let p = s.preview(id, 100, 100).unwrap();
