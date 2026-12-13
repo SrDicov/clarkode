@@ -2,3 +2,4 @@
 .clarkode/
 
 .tear-failures/
+tear-mbt/target/
