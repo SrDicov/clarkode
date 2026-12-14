@@ -1,8 +1,24 @@
 # Release notes
 
-Versión actual del producto: **v2.0.1** (`Cargo.toml`). El bloque `v0.4.x`
+Versión actual del producto: **v2.0.2** (`Cargo.toml`). El bloque `v0.4.x`
 de abajo es la migración histórica ironfd (slab/WAL/reactor) y no es el
 release del producto; v0.4.0 es un tag intermedio.
+
+# Clarkode v2.0.2
+
+- `install.sh` + `clarkode setup`: instalación en un comando y config global de
+  primer arranque (nunca guarda la clave).
+- `doctor`: sale con código distinto de 0 si falta la API key y valida la clave
+  contra `/models` (401/403 es fatal).
+- Sandbox: permite los caches estándar de `$HOME` (`~/.cargo`, `~/.cache`,
+  `~/.npm`; `~/.rustup` solo lectura). `~/.config` sigue denegado.
+- aarch64: compila y arranca (`SYS_kexec_file_load` era x86_64-only).
+- `--yolo` salta confirmaciones (`ask`), nunca una regla `deny`.
+- CLI y TUI con mensajes unificados en inglés.
+- CI de release: tests, builds musl x86_64/aarch64, `SHA256SUMS` y publicación
+  del release al empujar un tag `v*`.
+- Tests de propiedades con tear sobre el contrato del WAL y test de modelo de
+  la CLI de sesiones.
 
 # Histórico: migración ironfd (v0.4.1)
 
